@@ -1,6 +1,8 @@
 import time
 
+from db.dialect import SQLiteDialect
 from db.tool import Db
+from hot_cache import HotCache, default_ttl_for_dialect
 
 # 处罚类型：
 #   warn     警告，不影响账号
@@ -19,7 +21,20 @@ BAN_KIND_MIGRATION = "punishment_ban_kind_v1"
 class PunishmentsDb(Db):
     def __init__(self, path: str, port_api: int, dialect=None):
         super().__init__(path, port_api, -1, dialect=dialect)
+        self._restriction_cache = HotCache(
+            max_entries=10000,
+            ttl_seconds=default_ttl_for_dialect(self.dialect, external_enabled=False),
+        )
         self._ensure_table()
+
+    def configure_hot_cache(self, ttl_seconds: float) -> None:
+        if isinstance(self.dialect, SQLiteDialect):
+            self._restriction_cache.configure(ttl_seconds=ttl_seconds)
+        else:
+            self._restriction_cache.configure(ttl_seconds=0.0)
+
+    def hot_cache_stats(self) -> dict:
+        return {"restrictions": self._restriction_cache.stats()}
 
     def _ensure_table(self):
         self.execute("""
@@ -83,11 +98,13 @@ CREATE TABLE IF NOT EXISTS punishment_migrations (
             expires_at = now + float(duration_seconds)
         # 不要在外层再套 self.lock
         # execute() 内部已加锁
-        return int(self.execute(
+        pid = int(self.execute(
             "INSERT INTO punishments (uid, kind, reason, issued_by, "
             "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
             (int(uid), kind, reason, int(issued_by), now, expires_at),
         ) or 0)
+        self._restriction_cache.invalidate(int(uid))
+        return pid
 
     def list_for_user(self, uid: int, include_inactive: bool = True):
         rows = self.query(
@@ -128,7 +145,8 @@ CREATE TABLE IF NOT EXISTS punishment_migrations (
 
     def active_ban(self, uid: int):
         """当前生效的完全封禁"""
-        return self.active_of_kind(uid, "ban_full")
+        row = self.active_restriction(uid)
+        return row if (row is not None and row[2] == "ban_full") else None
 
     def active_permanent_ban(self, uid: int):
         """当前生效的永久完全封禁（不限时）"""
@@ -151,6 +169,16 @@ CREATE TABLE IF NOT EXISTS punishment_migrations (
 
     def active_restriction(self, uid: int):
         """当前生效的最高优先级处罚"""
+        uid_int = int(uid)
+        found, cached, token = self._restriction_cache.get_with_epoch(uid_int)
+        if found:
+            if cached is None:
+                return None
+            expires_at = cached[6]
+            if expires_at is not None and expires_at <= time.time():
+                self._restriction_cache.invalidate(uid_int)
+            else:
+                return tuple(cached)
         rows = self.query(
             "SELECT id, uid, kind, reason, issued_by, created_at, expires_at, "
             "revoked_at, revoked_by FROM punishments "
@@ -158,16 +186,32 @@ CREATE TABLE IF NOT EXISTS punishment_migrations (
             "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
             "ORDER BY CASE kind WHEN 'ban_full' THEN 0 WHEN 'ban' THEN 1 "
             "WHEN 'mute' THEN 2 ELSE 3 END, created_at DESC LIMIT 1",
-            (int(uid), time.time()),
+            (uid_int, time.time()),
         )
-        return rows[0] if rows else None
+        row = tuple(rows[0]) if rows else None
+        self._restriction_cache.put_if_fresh(uid_int, row, token)
+        return row
 
     def revoke(self, punishment_id: int, revoked_by: int) -> bool:
-        self.execute(
-            "UPDATE punishments SET revoked_at = ?, revoked_by = ? "
-            "WHERE id = ? AND revoked_at IS NULL",
-            (time.time(), int(revoked_by), int(punishment_id)),
-        )
+        pid_int = int(punishment_id)
+        revoker = int(revoked_by)
+        with self.lock:
+            def operation():
+                self.cursor.execute(
+                    "SELECT uid FROM punishments WHERE id = ?", (pid_int,)
+                )
+                row = self.cursor.fetchone()
+                self.cursor.execute(
+                    "UPDATE punishments SET revoked_at = ?, revoked_by = ? "
+                    "WHERE id = ? AND revoked_at IS NULL",
+                    (time.time(), revoker, pid_int),
+                )
+                changed = self.cursor.rowcount > 0
+                self.conn.commit()
+                if row is not None:
+                    self._restriction_cache.invalidate(int(row[0]))
+                return changed
+            return self._execute_with_retry(operation)
         return True
 
     @staticmethod

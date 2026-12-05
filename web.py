@@ -1,6 +1,13 @@
 from flask import Flask, send_file, redirect, request as flask_request, g as flask_g
 from flask import render_template_string, Response
 from werkzeug.middleware.proxy_fix import ProxyFix
+from proxy_trust import (
+    DEFAULT_TRUSTED_PROXY_CIDRS,
+    is_plaintext_allowed,
+    parse_trusted_proxy_cidrs,
+    resolve_forwarded_ip,
+    ip_in_networks,
+)
 import functools
 import json
 import register_tool
@@ -381,9 +388,15 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         )
         return response
 
+    def _is_http_plaintext_allowed(req):
+        cfg = read_config()
+        peer_ip = req.environ.get("tf.peer_ip") or req.remote_addr
+        return is_plaintext_allowed(peer_ip, req.headers, cfg)
+
     _route_api = return_app_route(
         app, pri, resolve_auth,
-        feature_checker=lambda path: feature_gate(read_config(), *path))
+        feature_checker=lambda path: feature_gate(read_config(), *path),
+        plaintext_checker=_is_http_plaintext_allowed)
 
     def api(*args, **kwargs):
         """
@@ -631,7 +644,36 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     group_cursor._config_reader = read_config
 
     _base_wsgi_app = app.wsgi_app
-    _proxy_state = {"enabled": None, "count": None}
+    _proto_fix_app = ProxyFix(_base_wsgi_app, x_for=0, x_proto=1)
+
+    class _TrustedProxyMiddleware:
+        def __init__(self, base_app, proto_fix_app):
+            self._base_app = base_app
+            self._proto_fix_app = proto_fix_app
+            self.reverse_proxy_enabled = False
+            self.proxy_count = 1
+            self.trusted_networks = parse_trusted_proxy_cidrs(DEFAULT_TRUSTED_PROXY_CIDRS)
+
+        def __call__(self, environ, start_response):
+            peer_ip = environ.get("REMOTE_ADDR", "")
+            environ["tf.peer_ip"] = peer_ip
+            if (
+                self.reverse_proxy_enabled
+                and self.proxy_count > 0
+                and ip_in_networks(peer_ip, self.trusted_networks)
+            ):
+                environ["REMOTE_ADDR"] = resolve_forwarded_ip(
+                    peer_ip,
+                    environ.get("HTTP_X_FORWARDED_FOR", ""),
+                    reverse_proxy_enabled=True,
+                    proxy_count=self.proxy_count,
+                    trusted_networks=self.trusted_networks,
+                )
+                return self._proto_fix_app(environ, start_response)
+            return self._base_app(environ, start_response)
+
+    _trusted_proxy_mw = _TrustedProxyMiddleware(_base_wsgi_app, _proto_fix_app)
+    app.wsgi_app = _trusted_proxy_mw
 
     def apply_proxy_fix(cfg):
         enabled = bool(cfg.get("reverse_proxy_enabled", False))
@@ -639,16 +681,25 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             count = max(int(cfg.get("proxy_count", 1)), 0)
         except (TypeError, ValueError):
             count = 1
-        if _proxy_state["enabled"] == enabled and _proxy_state["count"] == count:
+        _trusted_proxy_mw.reverse_proxy_enabled = enabled
+        _trusted_proxy_mw.proxy_count = count
+        _trusted_proxy_mw.trusted_networks = parse_trusted_proxy_cidrs(
+            cfg.get("trusted_proxy_cidrs", DEFAULT_TRUSTED_PROXY_CIDRS)
+        )
+
+    def apply_hot_cache_config(cfg):
+        if "hot_cache_ttl_seconds" not in cfg:
             return
-        if enabled:
-            app.wsgi_app = ProxyFix(_base_wsgi_app, x_for=count, x_proto=1)
-        else:
-            app.wsgi_app = _base_wsgi_app
-        _proxy_state["enabled"] = enabled
-        _proxy_state["count"] = count
+        try:
+            ttl = max(0.0, float(cfg["hot_cache_ttl_seconds"]))
+        except (TypeError, ValueError):
+            return
+        for cursor in (user_cursor, group_cursor, punishments_cursor, messages_cursor):
+            if cursor is not None and hasattr(cursor, "configure_hot_cache"):
+                cursor.configure_hot_cache(ttl)
 
     apply_proxy_fix(read_config())
+    apply_hot_cache_config(read_config())
 
     def build_notification(event : str, title : str, content : str, sender=None, meta=None):
         if isinstance(meta, dict):
@@ -765,7 +816,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 _config_stat = None
             apply_request_body_limit(_config_cache)
             apply_proxy_fix(_config_cache)
-            instant_contact.refresh_config()
+            apply_hot_cache_config(_config_cache)
+            if instant_contact is not None:
+                instant_contact.refresh_config()
             return dict(_config_cache)
 
     def _build_ice_servers(rtc_cfg):
@@ -839,6 +892,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "max_sticker_size" : cfg.get("max_sticker_size", 1048576),
             "email_activate" : bool(cfg.get("email_activate")),
             "legacy_auth_enabled" : bool(cfg.get("legacy_auth_enabled", True)),
+            "transport_encryption_mode" : (
+                cfg.get("transport_encryption_mode")
+                if cfg.get("transport_encryption_mode") in ("required", "optional")
+                else "required"
+            ),
             "jwt_expires_seconds" : int(cfg.get("jwt_expires_seconds", 3600)),
             "jwt_refresh_expires_seconds" : int(cfg.get("jwt_refresh_expires_seconds", 604800)),
             "jwt_max_per_user" : int(cfg.get("jwt_max_per_user", 5)),
@@ -878,6 +936,16 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             ret["smtp_use_ssl"] = cfg.get("smtp_use_ssl", True)
             ret["reverse_proxy_enabled"] = cfg.get("reverse_proxy_enabled", False)
             ret["proxy_count"] = cfg.get("proxy_count", 1)
+            ret["trusted_proxy_cidrs"] = cfg.get("trusted_proxy_cidrs", DEFAULT_TRUSTED_PROXY_CIDRS)
+            ret["plaintext_shared_secret_set"] = bool(cfg.get("plaintext_shared_secret"))
+            ret["ws_auth_concurrency"] = int(cfg.get("ws_auth_concurrency", 16))
+            ret["ws_auth_rate_limit"] = int(cfg.get("ws_auth_rate_limit", 60))
+            ret["ws_auth_fail_rate_limit"] = int(cfg.get("ws_auth_fail_rate_limit", 10))
+            ret["ws_auth_anon_fail_rate_limit"] = int(cfg.get("ws_auth_anon_fail_rate_limit", 30))
+            ret["ws_msg_rate_limit"] = int(cfg.get("ws_msg_rate_limit", 10))
+            ret["ws_hotpath_merged"] = bool(cfg.get("ws_hotpath_merged", True))
+            if "hot_cache_ttl_seconds" in cfg:
+                ret["hot_cache_ttl_seconds"] = int(cfg["hot_cache_ttl_seconds"])
             # 平台端点的非敏感项
             ret["platform_auth_issuer"] = (
                 cfg.get("platform_auth_issuer", "").strip().rstrip("/")
@@ -3119,6 +3187,52 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             if "proxy_count" in req:
                 updates["proxy_count"] = parse_int_setting(req["proxy_count"], minimum=0)
+
+            if "trusted_proxy_cidrs" in req:
+                value = req["trusted_proxy_cidrs"]
+                if not isinstance(value, str):
+                    return json.dumps({"success": False, "error": "invalid_request"})
+                parts = [item.strip() for item in value.split(",") if item.strip()]
+                for spec in parts:
+                    try:
+                        ipaddress.ip_network(spec, strict=False)
+                    except ValueError:
+                        return json.dumps({"success": False, "error": "invalid_request"})
+                updates["trusted_proxy_cidrs"] = ",".join(parts)
+
+            if "transport_encryption_mode" in req:
+                if req["transport_encryption_mode"] not in ("required", "optional"):
+                    return json.dumps({"success": False, "error": "invalid_request"})
+                updates["transport_encryption_mode"] = req["transport_encryption_mode"]
+
+            if "plaintext_shared_secret" in req:
+                value = req["plaintext_shared_secret"]
+                if not isinstance(value, str) or len(value) > 256:
+                    return json.dumps({"success": False, "error": "invalid_request"})
+                updates["plaintext_shared_secret"] = value.strip()
+
+            if "ws_auth_concurrency" in req:
+                updates["ws_auth_concurrency"] = parse_int_setting(req["ws_auth_concurrency"], minimum=1)
+
+            if "ws_auth_rate_limit" in req:
+                updates["ws_auth_rate_limit"] = parse_int_setting(req["ws_auth_rate_limit"], minimum=0, allow_unlimited=True)
+
+            if "ws_auth_fail_rate_limit" in req:
+                updates["ws_auth_fail_rate_limit"] = parse_int_setting(req["ws_auth_fail_rate_limit"], minimum=0, allow_unlimited=True)
+
+            if "ws_auth_anon_fail_rate_limit" in req:
+                updates["ws_auth_anon_fail_rate_limit"] = parse_int_setting(req["ws_auth_anon_fail_rate_limit"], minimum=0, allow_unlimited=True)
+
+            if "ws_msg_rate_limit" in req:
+                updates["ws_msg_rate_limit"] = parse_int_setting(req["ws_msg_rate_limit"], minimum=0, allow_unlimited=True)
+
+            if "ws_hotpath_merged" in req:
+                if not isinstance(req["ws_hotpath_merged"], bool):
+                    return json.dumps({"success": False, "error": "invalid_request"})
+                updates["ws_hotpath_merged"] = req["ws_hotpath_merged"]
+
+            if "hot_cache_ttl_seconds" in req:
+                updates["hot_cache_ttl_seconds"] = parse_int_setting(req["hot_cache_ttl_seconds"], minimum=0, allow_unlimited=True)
 
             if "legacy_auth_enabled" in req:
                 if not isinstance(req["legacy_auth_enabled"], bool):

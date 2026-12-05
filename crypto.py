@@ -12,7 +12,7 @@ import os
 import json
 import functools
 
-from flask import request
+from flask import make_response, request
 from jwt_tool import LEGACY_NOTE
 from json_store import restrict_private_file
 from error_codes import legacy_failure_body, normalize_error
@@ -42,7 +42,7 @@ def load_pub(path : str):
     
     return public_key
 
-def return_app_route(app,  pri, auth_resolver=None, feature_checker=None):
+def return_app_route(app, pri, auth_resolver=None, feature_checker=None, plaintext_checker=None):
     """
     app 是一个 flask 对象
     这个装饰器的目的是为了重载 app.route 方法，使其默认支持加密
@@ -64,8 +64,19 @@ def return_app_route(app,  pri, auth_resolver=None, feature_checker=None):
             @functools.wraps(func)
             def wrapper(*wrapper_args, **wrapper_kwargs):
                 req_data = request.get_json(cache=False)
+                is_plaintext = (
+                    plaintext_checker is not None
+                    and request.headers.get("X-TF-Plaintext") == "1"
+                    and plaintext_checker(request)
+                )
                 try:
-                    aes_key, _, content = deal_req_data(req_data, pri)
+                    if is_plaintext:
+                        if not isinstance(req_data, dict):
+                            raise ValueError("Expected a request object")
+                        aes_key = None
+                        content = req_data
+                    else:
+                        aes_key, _, content = deal_req_data(req_data, pri)
                     del req_data
                     detailed = content.get("detail_error") is True
                     if (feature is not None and feature_checker is not None
@@ -103,6 +114,11 @@ def return_app_route(app,  pri, auth_resolver=None, feature_checker=None):
                         ret = legacy_failure_body(ret)
                     if not isinstance(ret, str):
                         ret = json.dumps(ret, ensure_ascii=False, separators=(",", ":"))
+                    if is_plaintext:
+                        resp = make_response(ret, ret_status)
+                        resp.mimetype = "application/json"
+                        resp.headers["X-TF-Plaintext"] = "1"
+                        return resp
                     iv, ret = aes_encrypt(ret.encode("utf-8", errors="backslashreplace"), aes_key)
                     iv = base64.b64encode(iv).decode("utf-8")
                     ret = base64.b64encode(ret).decode("utf-8")

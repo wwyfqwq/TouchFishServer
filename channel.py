@@ -18,6 +18,12 @@ from mention_utils import resolve_mentioned_uids, should_alert, alert_from_prefe
 from config_utils import get_features
 import jwt_tool
 import jwt_keys
+from proxy_trust import (
+    DEFAULT_TRUSTED_PROXY_CIDRS,
+    is_plaintext_allowed,
+    parse_trusted_proxy_cidrs,
+    resolve_forwarded_ip,
+)
 
 async def to_thread(func, *args, **kwargs):
     loop = asyncio.get_running_loop()
@@ -206,6 +212,7 @@ class InstantConnect():
         self.external_issuers = []
         self._load_config()
         self.aes_key = dict()
+        self.plain_sockets = set()
         self.pri_key = crypto.load_pri("res/{}/secret/pri.pem".format(port_api))
         self.loop = None
         self._ws_lock = threading.Lock()
@@ -234,7 +241,19 @@ class InstantConnect():
         self._last_presence_reconcile = 0.0
         self._auth_lock = threading.Lock()
         self._auth_timestamps = defaultdict(deque)
-        self._auth_semaphore = asyncio.Semaphore(2)
+        self._auth_fail_timestamps = defaultdict(deque)
+        self._auth_anon_fail_timestamps = defaultdict(deque)
+        self._metrics_lock = threading.Lock()
+        self._metrics = {
+            "auth_rate_blocks": 0,
+            "auth_fail_blocks": 0,
+            "auth_anon_fail_blocks": 0,
+            "plain_connections": 0,
+            "encrypted_connections": 0,
+            "hotpath_merged_calls": 0,
+            "hotpath_legacy_calls": 0,
+        }
+        self._auth_semaphore = asyncio.Semaphore(self.ws_auth_concurrency)
         self._start_cleanup_thread()
 
     def _start_cleanup_thread(self):
@@ -355,14 +374,104 @@ class InstantConnect():
                 for k in expired:
                     del d[k]
         with self._auth_lock:
-            expired = [k for k, v in self._auth_timestamps.items() if not v or v[-1] < cutoff]
-            for k in expired:
-                del self._auth_timestamps[k]
+            for d in (
+                self._auth_timestamps,
+                self._auth_fail_timestamps,
+                self._auth_anon_fail_timestamps,
+            ):
+                expired = [k for k, v in d.items() if not v or v[-1] < cutoff]
+                for k in expired:
+                    del d[k]
 
-    def _check_ws_auth_rate(self, remote_address, limit: int = 5, window: float = 60.0) -> bool:
-        ip = remote_address[0] if isinstance(remote_address, tuple) else str(remote_address)
+    def _inc_metric(self, name: str, delta: int = 1) -> None:
+        with self._metrics_lock:
+            self._metrics[name] = self._metrics.get(name, 0) + delta
+
+    def metrics_snapshot(self) -> dict:
+        with self._metrics_lock:
+            return dict(self._metrics)
+
+    @staticmethod
+    def _peer_ip_of(remote_address) -> str:
+        if isinstance(remote_address, tuple) and remote_address:
+            return str(remote_address[0])
+        return str(remote_address or "unknown")
+
+    @staticmethod
+    def _ws_headers(websocket):
+        req = getattr(websocket, "request", None)
+        return getattr(req, "headers", None) if req is not None else None
+
+    def _resolve_client_ip(self, websocket) -> str:
+        peer_ip = self._peer_ip_of(getattr(websocket, "remote_address", None))
+        headers = self._ws_headers(websocket)
+        xff = headers.get("X-Forwarded-For") if headers is not None and hasattr(headers, "get") else None
+        return resolve_forwarded_ip(
+            peer_ip,
+            xff,
+            reverse_proxy_enabled=self.reverse_proxy_enabled,
+            proxy_count=self.proxy_count,
+            trusted_networks=self._trusted_proxy_networks,
+        )
+
+    @staticmethod
+    def _is_bucket_limited(timestamps, limit: int, window: float = 60.0) -> bool:
+        if limit <= 0:
+            return False
+        now = time.monotonic()
+        cutoff = now - window
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+        return len(timestamps) >= limit
+
+    def _check_ws_auth_rate(self, remote_address, limit: int | None = None, window: float = 60.0) -> bool:
+        eff_limit = self.ws_auth_rate_limit if limit is None else int(limit)
+        if eff_limit <= 0:
+            return True
+        ip = self._peer_ip_of(remote_address)
         with self._auth_lock:
-            return self._take_rate_slot(self._auth_timestamps[ip], limit, window)
+            allowed = self._take_rate_slot(self._auth_timestamps[ip], eff_limit, window)
+        if not allowed:
+            self._inc_metric("auth_rate_blocks")
+        return allowed
+
+    def _is_auth_fail_blocked(self, client_ip: str, uid: int) -> bool:
+        if self.ws_auth_fail_rate_limit <= 0:
+            return False
+        with self._auth_lock:
+            blocked = self._is_bucket_limited(
+                self._auth_fail_timestamps[(client_ip, int(uid))],
+                self.ws_auth_fail_rate_limit,
+                60.0,
+            )
+        if blocked:
+            self._inc_metric("auth_fail_blocks")
+        return blocked
+
+    def _record_auth_fail(self, client_ip: str, uid: int) -> None:
+        if self.ws_auth_fail_rate_limit <= 0:
+            return
+        with self._auth_lock:
+            self._auth_fail_timestamps[(client_ip, int(uid))].append(time.monotonic())
+
+    def _is_anon_fail_blocked(self, client_ip: str) -> bool:
+        if self.ws_auth_anon_fail_rate_limit <= 0:
+            return False
+        with self._auth_lock:
+            blocked = self._is_bucket_limited(
+                self._auth_anon_fail_timestamps[client_ip],
+                self.ws_auth_anon_fail_rate_limit,
+                60.0,
+            )
+        if blocked:
+            self._inc_metric("auth_anon_fail_blocks")
+        return blocked
+
+    def _record_anon_fail(self, client_ip: str) -> None:
+        if self.ws_auth_anon_fail_rate_limit <= 0:
+            return
+        with self._auth_lock:
+            self._auth_anon_fail_timestamps[client_ip].append(time.monotonic())
 
     @staticmethod
     def _take_rate_slot(timestamps, limit, window):
@@ -377,13 +486,15 @@ class InstantConnect():
 
     async def _auth_work(self, func, *args, timeout=10.0):
         """Keep the permit until the actual worker exits, even after a disconnected caller."""
+        sem = self._auth_semaphore
+
         def worker_done(task):
-            self._auth_semaphore.release()
+            sem.release()
             if not task.cancelled():
                 task.exception()
 
         async def run():
-            await self._auth_semaphore.acquire()
+            await sem.acquire()
             worker = asyncio.create_task(to_thread(func, *args))
             worker.add_done_callback(worker_done)
             return await asyncio.shield(worker)
@@ -479,7 +590,11 @@ class InstantConnect():
         except Exception:
             return ""
 
-    def _check_ws_rate(self, uid: int, max_per_second: int = 10, bucket: str = "msg") -> bool:
+    def _check_ws_rate(self, uid: int, max_per_second: int | None = None, bucket: str = "msg") -> bool:
+        if max_per_second is None:
+            max_per_second = self.ws_msg_rate_limit
+        if max_per_second <= 0:
+            return True
         buckets = (self._ws_typing_timestamps if bucket == "typing"
                    else self._ws_read_timestamps if bucket == "read" else self._ws_timestamps)
         with self._ws_lock:
@@ -507,6 +622,46 @@ class InstantConnect():
         self.rtc_turn_enabled = bool(rtc_cfg.get("turn_enabled", False)) if isinstance(rtc_cfg, dict) else False
         self.rtc_ice_servers = rtc_cfg.get("ice_servers", []) if isinstance(rtc_cfg, dict) else []
 
+        self.reverse_proxy_enabled = bool(cfg.get("reverse_proxy_enabled", False))
+        try:
+            self.proxy_count = max(0, int(cfg.get("proxy_count", 1)))
+        except (TypeError, ValueError):
+            self.proxy_count = 1
+        self.trusted_proxy_cidrs = cfg.get("trusted_proxy_cidrs", DEFAULT_TRUSTED_PROXY_CIDRS)
+        self._trusted_proxy_networks = parse_trusted_proxy_cidrs(self.trusted_proxy_cidrs)
+        mode = cfg.get("transport_encryption_mode", "required")
+        self.transport_encryption_mode = mode if mode in ("required", "optional") else "required"
+        secret = cfg.get("plaintext_shared_secret", "")
+        self.plaintext_shared_secret = secret.strip() if isinstance(secret, str) else ""
+
+        def _nonneg_int(key, default):
+            val = cfg.get(key, default)
+            if isinstance(val, bool):
+                return default
+            try:
+                return max(0, int(val))
+            except (TypeError, ValueError):
+                return default
+
+        new_conc = max(1, _nonneg_int("ws_auth_concurrency", 16))
+        old_conc = getattr(self, "ws_auth_concurrency", None)
+        self.ws_auth_concurrency = new_conc
+        if old_conc is not None and old_conc != new_conc and hasattr(self, "_auth_semaphore"):
+            self._auth_semaphore = asyncio.Semaphore(new_conc)
+        self.ws_auth_rate_limit = _nonneg_int("ws_auth_rate_limit", 60)
+        self.ws_auth_fail_rate_limit = _nonneg_int("ws_auth_fail_rate_limit", 10)
+        self.ws_auth_anon_fail_rate_limit = _nonneg_int("ws_auth_anon_fail_rate_limit", 30)
+        self.ws_msg_rate_limit = _nonneg_int("ws_msg_rate_limit", 10)
+        self.ws_hotpath_merged = bool(cfg.get("ws_hotpath_merged", True))
+
+    async def _close_plain_sockets(self, sockets):
+        for ws in sockets:
+            self._cleanup_client(ws)
+        await asyncio.gather(
+            *(ws.close(code=1008, reason="Encryption required") for ws in sockets),
+            return_exceptions=True,
+        )
+
     def refresh_config(self) -> bool:
         """重新从磁盘加载配置，返回是否成功
         """
@@ -518,10 +673,25 @@ class InstantConnect():
             print("[WARN] 重新加载配置失败，保留原值: {}".format(e))
             return False
         self._load_config(cfg)
+        if self.transport_encryption_mode == "required":
+            with self._clients_lock:
+                plain_list = list(self.plain_sockets)
+                for ws in plain_list:
+                    outbox = self.send_queue.get(ws)
+                    if outbox is not None:
+                        outbox.stop()
+            if self.loop is None:
+                for ws in plain_list:
+                    self._cleanup_client(ws)
+            elif plain_list:
+                asyncio.run_coroutine_threadsafe(self._close_plain_sockets(plain_list), self.loop)
         return True
 
     def encrypt_response(self, req : dict, websocket):
-        return self._encrypt_frame(_encode_frame(req), websocket).decode("ascii")
+        frame = _encode_frame(req)
+        if websocket in self.plain_sockets:
+            return frame.decode("utf-8")
+        return self._encrypt_frame(frame, websocket).decode("ascii")
 
     def _encrypt_frame(self, frame, websocket):
         iv, content = crypto.aes_encrypt(frame, self.aes_key[websocket])
@@ -560,6 +730,7 @@ class InstantConnect():
             if outbox is not None:
                 outbox.stop()
             self.aes_key.pop(websocket, None)
+            self.plain_sockets.discard(websocket)
         # 最后一个连接掉线时启动下线宽限（不在此加锁块内，避免与 filter_online 死锁）
         if last_uid is not None:
             self._schedule_offline(last_uid)
@@ -1066,14 +1237,17 @@ class InstantConnect():
                        for uid, message in prepared if uid in targets)
         return [message for _, message in prepared]
 
-    def push_group_message(self, members, sender_uid, message, *, respect_preferences=True):
+    def push_group_message(self, members, sender_uid, message, *, respect_preferences=True, preferences=None):
         """Serialize each distinct pair of recipient flags once, across all devices."""
         targets = self._outboxes_by_uid(members)
         if not targets:
             return
         mentioned = set(message["mentioned_uids"])
-        preferences = (self.messages_cursor.get_room_preference_map(targets, message["room_id"])
-                       if respect_preferences else {})
+        if preferences is None:
+            preferences = (self.messages_cursor.get_room_preference_map(targets, message["room_id"])
+                           if respect_preferences else {})
+        elif not respect_preferences:
+            preferences = {}
         variants = defaultdict(list)
         for uid, outboxes in targets.items():
             alert = uid != sender_uid and alert_from_preference(preferences.get(uid), uid, mentioned)
@@ -1117,10 +1291,40 @@ class InstantConnect():
         """断开该会话的所有 WebSocket 连接。"""
         self._disconnect_matching(self.clients_session, session_id)
 
-    async def _register_login(self, websocket, message):
+    async def _extract_verified_local_uid(self, token: str):
+        """Return integer sub only when token passes local cryptographic verification."""
+        def _check():
+            payload = jwt_tool.verify_local_token(
+                self.jwt_secret, token, self.jwt_key_store
+            )
+            if payload is None:
+                return None
+            try:
+                return int(payload.get("sub"))
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            return await self._auth_work(_check)
+        except Exception:
+            return None
+
+    async def _register_login(self, websocket, message, client_ip=None):
         # A worker can return an old credential result while an HTTP thread revokes it.
         # Check the revision under the same lock used to snapshot revoked connections.
         token = message.get("token")
+        verified_uid = None
+        if client_ip is not None:
+            if token:
+                verified_uid = await self._extract_verified_local_uid(token)
+                if verified_uid is not None:
+                    if self._is_auth_fail_blocked(client_ip, verified_uid):
+                        raise _WsAuthRejected("rate_limited")
+                elif self._is_anon_fail_blocked(client_ip):
+                    raise _WsAuthRejected("rate_limited")
+            elif self._is_anon_fail_blocked(client_ip):
+                raise _WsAuthRejected("rate_limited")
+
         target = None if token else _parse_room_target("U{}".format(message.get("uid")))
         while True:
             with self._clients_lock:
@@ -1132,6 +1336,11 @@ class InstantConnect():
             else:
                 identity = None
             if identity is None:
+                if client_ip is not None:
+                    if token and verified_uid is not None:
+                        self._record_auth_fail(client_ip, verified_uid)
+                    else:
+                        self._record_anon_fail(client_ip)
                 reason = ""
                 if token:
                     try:
@@ -1159,11 +1368,15 @@ class InstantConnect():
                 return uid, became_online, queue, expires_at
 
     async def sender(self, websocket, queue):
+        is_plain = websocket in self.plain_sockets
         try:
             count = 0
             byte_count = 0
             while (frame := await queue.get()) is not None:
-                await websocket.send(self._encrypt_frame(frame, websocket), text=True)
+                await websocket.send(
+                    frame if is_plain else self._encrypt_frame(frame, websocket),
+                    text=True,
+                )
                 count += 1
                 byte_count += len(frame)
                 # send() may complete synchronously on a writable socket.
@@ -1172,45 +1385,453 @@ class InstantConnect():
                     count = byte_count = 0
         except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed):
             pass
-    
+
+    def _validate_message_common(self, sender_uid: int, message: dict):
+        info = self.user_cursor.uid_query(sender_uid)
+        block = content_block(
+            self.punishments_cursor, sender_uid, info[0][4] if info else "unknown"
+        )
+        if block is not None:
+            return None, {
+                "action": "ack",
+                "client_mid": message.get("client_mid"),
+                "status": "failed",
+                "error": block,
+                "disconnect": block == "account_banned",
+            }
+        if not self._check_ws_rate(sender_uid):
+            return None, {
+                "action": "ack",
+                "client_mid": message.get("client_mid"),
+                "status": "failed",
+                "error": "rate_limited",
+            }
+        content = message.get("content")
+        client_mid = message.get("client_mid")
+        if (not isinstance(content, dict)
+                or (client_mid is not None and not isinstance(client_mid, str)
+                    and (type(client_mid) is not int or not -(2**63) <= client_mid < 2**63))):
+            return None, {
+                "action": "ack",
+                "client_mid": client_mid,
+                "status": "failed",
+                "error": "invalid_request",
+            }
+        target = _parse_room_target(content.get("send_to"))
+        if target is None:
+            return None, {
+                "action": "ack",
+                "client_mid": client_mid,
+                "status": "failed",
+                "error": "invalid_target",
+            }
+        target_kind, target_id = target
+        chat_feature = "group_chat" if target_kind == "G" else "private_chat"
+        if not self.features.get("chat", {}).get(chat_feature, True):
+            return None, {
+                "action": "ack",
+                "client_mid": client_mid,
+                "status": "failed",
+                "error": "feature_disabled_" + chat_feature,
+            }
+        quote = _parse_quote(content)
+        if quote is None:
+            return None, {
+                "action": "ack",
+                "client_mid": client_mid,
+                "status": "failed",
+                "error": "invalid_quote",
+            }
+        if quote >= 0 and not self._verify_quote(quote, target_kind, target_id, sender_uid):
+            return None, {
+                "action": "ack",
+                "client_mid": client_mid,
+                "status": "failed",
+                "error": "invalid_quote",
+            }
+        return (content, client_mid, target_kind, target_id, quote), None
+
+    def _process_plain_message_sync(self, sender_uid: int, message: dict) -> dict:
+        parsed, err = self._validate_message_common(sender_uid, message)
+        if err is not None:
+            return err
+        content, client_mid, target_kind, target_id, quote = parsed
+        plain = content.get("plain")
+        if not isinstance(plain, str):
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "invalid_request"}
+        if len(plain) > self.max_message_length:
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "message_too_long"}
+
+        if target_kind == "U":
+            send_to = target_id
+            if not self.user_cursor.is_friend(sender_uid, send_to):
+                return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "not_friends"}
+            mentioned_uids = (
+                resolve_mentioned_uids(plain, self.user_cursor, [send_to], exclude_uid=sender_uid)
+                if "@" in plain else []
+            )
+            msg_record = self.messages_cursor.add_message(
+                sender_uid, send_to, plain,
+                content_type="plain", quote=quote,
+                client_mid=client_mid, mentioned_uids=mentioned_uids,
+            )
+            if msg_record.get("duplicate"):
+                if not self.messages_cursor.request_matches(
+                        msg_record["mid"], sender_uid, send_to, plain, "plain", quote=quote):
+                    return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "client_mid_conflict"}
+                return {"action": "ack", "client_mid": client_mid, "mid": msg_record["mid"], "status": "sent"}
+
+            sender_str = "U{}".format(sender_uid)
+            recv_notif = {
+                "event": "message.plain",
+                "title": str(msg_record["send_time"]),
+                "content": plain,
+                "sender": sender_str,
+                "meta": quote,
+                "mid": msg_record["mid"],
+                "client_mid": client_mid,
+                "room_id": sender_str,
+                "room_seq": msg_record.get("room_seq"),
+                "quote_preview": (
+                    self.messages_cursor.get_quote_preview(quote, msg_record) if quote >= 0 else None
+                ),
+                "mentioned_uids": mentioned_uids,
+                "mentions_me": send_to in mentioned_uids,
+                "should_alert": should_alert(self.messages_cursor, send_to, sender_str, mentioned_uids),
+            }
+            sender_notif = dict(recv_notif)
+            sender_notif["room_id"] = "U{}".format(send_to)
+            sender_notif["mentions_me"] = False
+            sender_notif["should_alert"] = False
+            room_key = self.messages_cursor.room_key_of(sender_uid, send_to)
+            show_read = self._read_receipt_enabled() and self._user_shows_read_status(sender_uid)
+            return {
+                "action": "deliver_private",
+                "client_mid": client_mid,
+                "mid": msg_record["mid"],
+                "room_seq": msg_record.get("room_seq") or 0,
+                "send_to": send_to,
+                "recv_notif": recv_notif,
+                "sender_notif": sender_notif,
+                "room_key": room_key,
+                "show_read": show_read,
+            }
+
+        gid = target_id
+        members, error = self._group_recipients(gid, sender_uid)
+        if error:
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": error}
+        sender_str = "G{}U{}".format(gid, sender_uid)
+        mentioned_uids = (
+            resolve_mentioned_uids(plain, self.user_cursor, members, exclude_uid=sender_uid)
+            if "@" in plain else []
+        )
+        msg_record = self.messages_cursor.add_message(
+            sender_uid, 0, plain,
+            content_type="plain", quote=quote, group_id=gid,
+            client_mid=client_mid, mentioned_uids=mentioned_uids,
+        )
+        if msg_record.get("duplicate"):
+            if not self.messages_cursor.request_matches(
+                    msg_record["mid"], sender_uid, 0, plain, "plain", quote=quote, group_id=gid):
+                return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "client_mid_conflict"}
+            return {"action": "ack", "client_mid": client_mid, "mid": msg_record["mid"], "status": "sent"}
+
+        notif_dict = {
+            "event": "message.plain",
+            "title": str(msg_record["send_time"]),
+            "content": plain,
+            "sender": sender_str,
+            "meta": quote,
+            "mid": msg_record["mid"],
+            "client_mid": client_mid,
+            "room_id": "G{}".format(gid),
+            "group_id": gid,
+            "room_seq": msg_record.get("room_seq"),
+            "quote_preview": (
+                self.messages_cursor.get_quote_preview(quote, msg_record) if quote >= 0 else None
+            ),
+            "mentioned_uids": mentioned_uids,
+        }
+        online_uids = self.filter_online(members)
+        preferences = (
+            self.messages_cursor.get_room_preference_map(online_uids, notif_dict["room_id"])
+            if online_uids else {}
+        )
+        return {
+            "action": "deliver_group",
+            "client_mid": client_mid,
+            "mid": msg_record["mid"],
+            "gid": gid,
+            "members": members,
+            "notif": notif_dict,
+            "preferences": preferences,
+        }
+
+    def _process_file_message_sync(self, sender_uid: int, message: dict) -> dict:
+        parsed, err = self._validate_message_common(sender_uid, message)
+        if err is not None:
+            return err
+        content, client_mid, target_kind, target_id, quote = parsed
+        file_hashes = content.get("file_hashes")
+        duration = content.get("duration_ms")
+        try:
+            duration = int(duration) if duration is not None else None
+        except (TypeError, ValueError, OverflowError):
+            duration = None
+        if duration is not None and not 0 <= duration < 2**31:
+            duration = None
+        if not isinstance(file_hashes, str) or len(file_hashes) != 64 or not all(c in "0123456789abcdefABCDEF" for c in file_hashes):
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "invalid_file_hash"}
+
+        if target_kind == "U":
+            send_to = target_id
+            if not self.user_cursor.is_friend(sender_uid, send_to):
+                return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "not_friends"}
+            metadata = (
+                self.file_cursor.acquire_reference(sender_uid, file_hashes)
+                if self.file_cursor is not None else None
+            )
+            if metadata is None:
+                return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "file_not_owned"}
+            try:
+                msg_record = self.messages_cursor.add_message(
+                    sender_uid, send_to, file_hashes,
+                    content_type="file", file_hash=file_hashes, quote=quote,
+                    client_mid=client_mid, file_name=metadata["file_name"],
+                    duration=duration, add_file_reference=self.file_cursor.add_reference,
+                    remove_file_reference=self.file_cursor.remove_reference,
+                )
+            except db.FileReferenceUnavailable:
+                return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "file_reference_failed"}
+            if msg_record.get("duplicate"):
+                if not self.messages_cursor.request_matches(
+                        msg_record["mid"], sender_uid, send_to, file_hashes, "file",
+                        file_hash=file_hashes, quote=quote, duration=duration):
+                    return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "client_mid_conflict"}
+                return {"action": "ack", "client_mid": client_mid, "mid": msg_record["mid"], "status": "sent"}
+
+            sender_str = "U{}".format(sender_uid)
+            recv_notif = {
+                "event": "message.file",
+                "title": str(msg_record["send_time"]),
+                "content": file_hashes,
+                "sender": sender_str,
+                "meta": {"quote": quote, "avatar_url": "/avatar/get_avatar/user/{}".format(sender_uid)},
+                "quote": quote,
+                "mid": msg_record["mid"],
+                "file_hash": file_hashes,
+                "client_mid": client_mid,
+                "room_id": sender_str,
+                "room_seq": msg_record.get("room_seq"),
+                "quote_preview": (
+                    self.messages_cursor.get_quote_preview(quote, msg_record) if quote >= 0 else None
+                ),
+            }
+            if duration is not None:
+                recv_notif["duration"] = duration
+            if self.file_cursor is not None:
+                recv_notif["file"] = _metadata_with_name(
+                    self.file_cursor.get_metadata(file_hashes, owner_uid=sender_uid),
+                    metadata["file_name"],
+                )
+            recv_notif["mentioned_uids"] = []
+            recv_notif["mentions_me"] = False
+            recv_notif["should_alert"] = should_alert(self.messages_cursor, send_to, sender_str, [])
+            sender_notif = dict(recv_notif)
+            sender_notif["room_id"] = "U{}".format(send_to)
+            sender_notif["should_alert"] = False
+            room_key = self.messages_cursor.room_key_of(sender_uid, send_to)
+            show_read = self._read_receipt_enabled() and self._user_shows_read_status(sender_uid)
+            return {
+                "action": "deliver_private",
+                "client_mid": client_mid,
+                "mid": msg_record["mid"],
+                "room_seq": msg_record.get("room_seq") or 0,
+                "send_to": send_to,
+                "recv_notif": recv_notif,
+                "sender_notif": sender_notif,
+                "room_key": room_key,
+                "show_read": show_read,
+            }
+
+        gid = target_id
+        members, error = self._group_recipients(gid, sender_uid)
+        if error:
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": error}
+        sender_str = "G{}U{}".format(gid, sender_uid)
+        metadata = (
+            self.file_cursor.acquire_reference(sender_uid, file_hashes)
+            if self.file_cursor is not None else None
+        )
+        if metadata is None:
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "file_not_owned"}
+        try:
+            msg_record = self.messages_cursor.add_message(
+                sender_uid, 0, file_hashes,
+                content_type="file", file_hash=file_hashes, quote=quote, group_id=gid,
+                client_mid=client_mid, file_name=metadata["file_name"],
+                duration=duration, add_file_reference=self.file_cursor.add_reference,
+                remove_file_reference=self.file_cursor.remove_reference,
+            )
+        except db.FileReferenceUnavailable:
+            return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "file_reference_failed"}
+        if msg_record.get("duplicate"):
+            if not self.messages_cursor.request_matches(
+                    msg_record["mid"], sender_uid, 0, file_hashes, "file",
+                    file_hash=file_hashes, quote=quote, group_id=gid, duration=duration):
+                return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": "client_mid_conflict"}
+            return {"action": "ack", "client_mid": client_mid, "mid": msg_record["mid"], "status": "sent"}
+
+        notif_dict = {
+            "event": "message.file",
+            "title": str(msg_record["send_time"]),
+            "content": file_hashes,
+            "sender": sender_str,
+            "meta": {"quote": quote, "avatar_url": "/avatar/get_avatar/user/{}".format(sender_uid)},
+            "quote": quote,
+            "mid": msg_record["mid"],
+            "file_hash": file_hashes,
+            "client_mid": client_mid,
+            "room_id": "G{}".format(gid),
+            "group_id": gid,
+            "room_seq": msg_record.get("room_seq"),
+            "quote_preview": (
+                self.messages_cursor.get_quote_preview(quote, msg_record) if quote >= 0 else None
+            ),
+        }
+        if duration is not None:
+            notif_dict["duration"] = duration
+        if self.file_cursor is not None:
+            notif_dict["file"] = _metadata_with_name(
+                self.file_cursor.get_metadata(file_hashes, owner_uid=sender_uid),
+                metadata["file_name"],
+            )
+        notif_dict["mentioned_uids"] = []
+        online_uids = self.filter_online(members)
+        preferences = (
+            self.messages_cursor.get_room_preference_map(online_uids, notif_dict["room_id"])
+            if online_uids else {}
+        )
+        return {
+            "action": "deliver_group",
+            "client_mid": client_mid,
+            "mid": msg_record["mid"],
+            "gid": gid,
+            "members": members,
+            "notif": notif_dict,
+            "preferences": preferences,
+        }
+
+    def _process_read_sync(self, sender_uid: int, message: dict):
+        if not self._check_ws_rate(sender_uid, max_per_second=5, bucket="read"):
+            return None
+        room_id = message.get("room_id")
+        last_mid = message.get("last_mid")
+        if (not isinstance(room_id, str) or isinstance(last_mid, bool)
+                or not isinstance(last_mid, int) or not 0 < last_mid < 2**63):
+            return None
+        if not can_access_room(self.user_cursor, self.group_cursor, sender_uid, room_id):
+            return None
+        if room_id.startswith("U"):
+            room_key = self.messages_cursor.room_key_of(sender_uid, int(room_id[1:]))
+        else:
+            room_key = self.messages_cursor.room_key_of(sender_uid, 0, group_id=int(room_id[1:]))
+        cursor = self.messages_cursor.sync_cursor_for_mid(room_key, last_mid)
+        if cursor is None or cursor[0] is None:
+            return None
+        if not self.messages_cursor.update_read_state(sender_uid, room_key, cursor[0], last_mid):
+            return None
+        show_read = (
+            self._read_receipt_enabled() and self._user_shows_read_status(sender_uid)
+            if room_id.startswith("U") else False
+        )
+        return {
+            "room_id": room_id,
+            "last_mid": last_mid,
+            "last_seq": cursor[0],
+            "room_key": room_key,
+            "show_read": show_read,
+        }
+
     async def handler(self, websocket: ServerConnection):
         with self._clients_lock:
             self.connected_clients[-1].add(websocket)
             self.clients_belonged[websocket] = -1
+        client_ip = self._resolve_client_ip(websocket)
+        rate_rejected = False
         try:
-            if not self._check_ws_auth_rate(websocket.remote_address):
+            if not self._check_ws_auth_rate(client_ip):
+                rate_rejected = True
                 raise ValueError("登录请求过于频繁")
             message = await asyncio.wait_for(websocket.recv(), timeout=5.0)
             message = json.loads(message)
-            if message['type'] != 'REQ.UPDATE_AES_KEY':
-                raise ValueError("{} 而非 REQ.UPDATE_AES_KEY".format(message.get('type')))
-            wrapped_key = base64.b64decode(message["aes_key"])
-            if len(wrapped_key) != (self.pri_key.key_size + 7) // 8:
-                raise ValueError("RSA key envelope has the wrong length")
-            aes_key = await self._auth_work(crypto.decrypt, self.pri_key, wrapped_key)
-            if len(aes_key) not in (16, 24, 32):
-                raise ValueError("Invalid AES key length")
-            self.aes_key[websocket] = aes_key
+            msg_type = message.get("type") if isinstance(message, dict) else None
+            if msg_type == "REQ.PLAIN_TRANSPORT":
+                cfg_snapshot = {
+                    "transport_encryption_mode": self.transport_encryption_mode,
+                    "trusted_proxy_cidrs": self.trusted_proxy_cidrs,
+                    "plaintext_shared_secret": self.plaintext_shared_secret,
+                }
+                peer_ip = self._peer_ip_of(getattr(websocket, "remote_address", None))
+                headers = self._ws_headers(websocket)
+                if not is_plaintext_allowed(
+                    peer_ip,
+                    headers,
+                    cfg_snapshot,
+                    trusted_networks=self._trusted_proxy_networks,
+                ):
+                    self._inc_metric("plain_rejected")
+                    raise ValueError("Plaintext transport rejected")
+                with self._clients_lock:
+                    self.plain_sockets.add(websocket)
+                self._inc_metric("plain_connections")
+            elif msg_type == "REQ.UPDATE_AES_KEY":
+                wrapped_key = base64.b64decode(message["aes_key"])
+                if len(wrapped_key) != (self.pri_key.key_size + 7) // 8:
+                    raise ValueError("RSA key envelope has the wrong length")
+                aes_key = await self._auth_work(crypto.decrypt, self.pri_key, wrapped_key)
+                if len(aes_key) not in (16, 24, 32):
+                    raise ValueError("Invalid AES key length")
+                self.aes_key[websocket] = aes_key
+                self._inc_metric("encrypted_connections")
+            else:
+                raise ValueError("{} 而非 REQ.UPDATE_AES_KEY".format(msg_type))
 
         except asyncio.CancelledError:
             self._cleanup_client(websocket)
             raise
         except Exception:
+            if not rate_rejected:
+                self._record_anon_fail(client_ip)
             self._cleanup_client(websocket)
             print("[ERR] 客户端链接 WS 服务器后没有发出 AES 密钥声明")
             return
         
+        is_plain = websocket in self.plain_sockets
         expiry_task = None
         send_task = None
         expires_at = None
         try:
-            message = await asyncio.wait_for(websocket.recv(), timeout=5.0)
-            message = json.loads(message)
-            message = json.loads(crypto.aes_decrypt(base64.b64decode(message['iv']), base64.b64decode(message['content']), self.aes_key[websocket]))
-            if message['type'] != 'AUTH.LOGIN':
-                raise ValueError("{} 而非 AUTH.LOGIN".format(message.get('type')))
+            raw = await asyncio.wait_for(websocket.recv(), timeout=5.0)
+            message = json.loads(raw)
+            if not is_plain:
+                message = json.loads(
+                    crypto.aes_decrypt(
+                        base64.b64decode(message["iv"]),
+                        base64.b64decode(message["content"]),
+                        self.aes_key[websocket],
+                    )
+                )
+            if not isinstance(message, dict) or message.get("type") != "AUTH.LOGIN":
+                raise ValueError(
+                    "{} 而非 AUTH.LOGIN".format(
+                        message.get("type") if isinstance(message, dict) else None
+                    )
+                )
             verified_uid, became_online, queue, expires_at = await asyncio.wait_for(
-                self._register_login(websocket, message), timeout=10.0)
+                self._register_login(websocket, message, client_ip=client_ip), timeout=10.0
+            )
             if queue.closed:
                 self._cleanup_client(websocket)
                 return
@@ -1239,6 +1860,7 @@ class InstantConnect():
             self._cleanup_client(websocket)
             raise
         except Exception:
+            self._record_anon_fail(client_ip)
             print("[ERR] 客户端链接 WS 服务器后没有登录")
             return
         finally:
@@ -1253,7 +1875,14 @@ class InstantConnect():
                     break
                 self._touch_client_activity(websocket)
                 message = json.loads(message)
-                message = json.loads(crypto.aes_decrypt(base64.b64decode(message['iv']), base64.b64decode(message['content']), self.aes_key[websocket]))
+                if not is_plain:
+                    message = json.loads(
+                        crypto.aes_decrypt(
+                            base64.b64decode(message["iv"]),
+                            base64.b64decode(message["content"]),
+                            self.aes_key[websocket],
+                        )
+                    )
                 if not isinstance(message, dict) or not isinstance(message.get("type"), str):
                     continue
                 sender_uid = self.clients_belonged[websocket]
@@ -1263,6 +1892,57 @@ class InstantConnect():
                     continue
 
                 if message['type'] in ("message.plain", "message.file"):
+                    if self.ws_hotpath_merged:
+                        self._inc_metric("hotpath_merged_calls")
+                        worker = (
+                            self._process_plain_message_sync
+                            if message["type"] == "message.plain"
+                            else self._process_file_message_sync
+                        )
+                        res = await to_thread(worker, sender_uid, message)
+                        action = res["action"]
+                        if action == "ack":
+                            self._queue_ack(
+                                websocket,
+                                res.get("client_mid"),
+                                status=res.get("status", "sent"),
+                                mid=res.get("mid"),
+                                error=res.get("error"),
+                            )
+                            if res.get("disconnect"):
+                                break
+                            continue
+                        if action == "deliver_private":
+                            self._queue_ack(
+                                websocket, res["client_mid"], mid=res["mid"], status="sent"
+                            )
+                            self.push_message(res["send_to"], res["recv_notif"])
+                            self.push_message(sender_uid, res["sender_notif"])
+                            if res["show_read"] and res["room_seq"] > 0:
+                                self._emit_read_receipt(
+                                    sender_uid,
+                                    res["send_to"],
+                                    res["room_key"],
+                                    res["mid"],
+                                    res["room_seq"],
+                                )
+                            continue
+                        if action == "deliver_group":
+                            self._queue_ack(
+                                websocket, res["client_mid"], mid=res["mid"], status="sent"
+                            )
+                            try:
+                                self.push_group_message(
+                                    res["members"],
+                                    sender_uid,
+                                    res["notif"],
+                                    preferences=res["preferences"],
+                                )
+                            except Exception as e:
+                                print("[WARN] 批量推送失败(群{}): {}".format(res["gid"], e))
+                            continue
+
+                    self._inc_metric("hotpath_legacy_calls")
                     info = await to_thread(self.user_cursor.uid_query, sender_uid)
                     block = await to_thread(
                         content_block, self.punishments_cursor,
@@ -1667,6 +2347,30 @@ class InstantConnect():
 
                 elif message["type"] == "message.read":
                     sender_uid = self.clients_belonged[websocket]
+                    if self.ws_hotpath_merged:
+                        self._inc_metric("hotpath_merged_calls")
+                        res = await to_thread(self._process_read_sync, sender_uid, message)
+                        if res is None:
+                            continue
+                        self.push_raw(sender_uid, {
+                            "type": "message.read",
+                            "room_id": res["room_id"],
+                            "uid": sender_uid,
+                            "last_mid": res["last_mid"],
+                            "last_seq": res["last_seq"],
+                            "ts": int(time.time() * 1000),
+                        }, exclude_websocket=websocket)
+                        if res["room_id"].startswith("U") and res["show_read"] and res["last_seq"] > 0:
+                            self._emit_read_receipt(
+                                sender_uid,
+                                int(res["room_id"][1:]),
+                                res["room_key"],
+                                res["last_mid"],
+                                res["last_seq"],
+                            )
+                        continue
+
+                    self._inc_metric("hotpath_legacy_calls")
                     if not self._check_ws_rate(sender_uid, max_per_second=5, bucket="read"):
                         continue
                     room_id = message.get("room_id")

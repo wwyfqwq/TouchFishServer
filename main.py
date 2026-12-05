@@ -19,6 +19,7 @@ from file import (init, ensure_storage_dirs, collect_expired, sweep_stale_chunk_
                   sweep_orphan_media, start_media_worker, set_media_notifier)
 import logging
 from crypto import generate_rsa_keys, load_pub, load_pri
+from proxy_trust import DEFAULT_TRUSTED_PROXY_CIDRS, emit_proxy_security_warnings
 import time
 import os
 import sys
@@ -210,6 +211,15 @@ def _initialize_new_instance(databases):
         "smtp_use_ssl" : True,
         "reverse_proxy_enabled" : False,
         "proxy_count" : 1,
+        "trusted_proxy_cidrs" : DEFAULT_TRUSTED_PROXY_CIDRS,
+        "transport_encryption_mode" : "required",
+        "plaintext_shared_secret" : "",
+        "ws_auth_concurrency" : 16,
+        "ws_auth_rate_limit" : 60,
+        "ws_auth_fail_rate_limit" : 10,
+        "ws_auth_anon_fail_rate_limit" : 30,
+        "ws_msg_rate_limit" : 10,
+        "ws_hotpath_merged" : True,
         "file_last_time" : 72,
         "file_download_mode" : "redirect",
         "media_features" : True,
@@ -764,6 +774,7 @@ def main(args=None):
         tickets_cursor=TICKETS_CURSOR, punishments_cursor=PUNISHMENTS_CURSOR,
         jwt_key_store=JWT_KEY_STORE,
     )
+    emit_proxy_security_warnings(server_cfg, BIND_HOST, lambda msg: prt(msg, "yellow"))
     start_api = args.start_api
     if not args.cli_mode:
         prt("注意：生产环境内不适合显式启动 api 服务器！", "yellow")

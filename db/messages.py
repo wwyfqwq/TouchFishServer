@@ -1,5 +1,6 @@
 from db.dialect import MySQLDialect, PostgreSQLDialect
 from db.tool import Db
+from hot_cache import HotCache, default_ttl_for_dialect
 import json
 import time
 
@@ -16,6 +17,9 @@ class MessagesDb(Db):
 
     def __init__(self, path: str, port_api: int, dialect=None):
         super().__init__(path, port_api, -1, dialect=dialect)
+        ttl = default_ttl_for_dialect(self.dialect, external_enabled=True)
+        self._pref_cache = HotCache(max_entries=50000, ttl_seconds=ttl)
+        self._pref_map_cache = HotCache(max_entries=50000, ttl_seconds=ttl)
         self._implicit_watermark = self._watermark_upsert(genuine=False)
         self._explicit_watermark = self._watermark_upsert(genuine=True)
         self._create_table()
@@ -907,6 +911,8 @@ class MessagesDb(Db):
                 self.cursor.execute(
                     "DELETE FROM message_mentions WHERE uid = ?", (uid,))
                 self.conn.commit()
+                self._pref_cache.invalidate_predicate(lambda k: k[0] == uid)
+                self._pref_map_cache.invalidate_predicate(lambda k: k[0] == uid)
                 return True
             return self._execute_with_retry(operation)
 
@@ -942,35 +948,78 @@ class MessagesDb(Db):
             for row in rows
         }
 
+    def configure_hot_cache(self, ttl_seconds: float) -> None:
+        self._pref_cache.configure(ttl_seconds=ttl_seconds)
+        self._pref_map_cache.configure(ttl_seconds=ttl_seconds)
+
+    def hot_cache_stats(self) -> dict:
+        return {
+            "room_preference": self._pref_cache.stats(),
+            "room_preference_map": self._pref_map_cache.stats(),
+        }
+
     def get_room_preference_map(self, uids, room_id: str) -> dict:
         """批量获取多个用户对同一房间的通知偏好"""
-        uids = list({int(uid) for uid in uids})
+        uid_list = list({int(uid) for uid in uids})
+        if not uid_list:
+            return {}
         preferences = {}
-        for start in range(0, len(uids), 500):
-            batch = uids[start:start + 500]
+        missing = []
+        tokens = {}
+        for uid in uid_list:
+            key = (uid, room_id)
+            found, cached, token = self._pref_map_cache.get_with_epoch(key)
+            if found:
+                if cached is not None:
+                    preferences[uid] = {"is_pinned": cached[0], "notify_level": cached[1]}
+            else:
+                missing.append(uid)
+                tokens[uid] = token
+        for start in range(0, len(missing), 500):
+            batch = missing[start:start + 500]
             placeholders = ",".join("?" * len(batch))
             rows = self.query(
                 "SELECT uid, is_pinned, notify_level FROM room_preferences "
                 "WHERE uid IN ({}) AND room_id = ?".format(placeholders),
                 tuple(batch) + (room_id,),
             )
+            found_in_batch = set()
             for uid, pinned, level in rows:
-                preferences[uid] = {"is_pinned": bool(pinned), "notify_level": int(level)}
+                uid_int = int(uid)
+                val = (bool(pinned), int(level))
+                preferences[uid_int] = {"is_pinned": val[0], "notify_level": val[1]}
+                self._pref_map_cache.put_if_fresh((uid_int, room_id), val, tokens[uid_int])
+                found_in_batch.add(uid_int)
+            for uid_int in batch:
+                if uid_int not in found_in_batch:
+                    self._pref_map_cache.put_if_fresh((uid_int, room_id), None, tokens[uid_int])
         return preferences
 
     def get_room_preference(self, uid: int, room_id: str) -> dict:
+        key = (int(uid), str(room_id))
+        found, cached, token = self._pref_cache.get_with_epoch(key)
+        if found:
+            return {
+                "is_pinned": cached[0],
+                "notify_level": cached[1],
+                "alias": cached[2],
+                "description": cached[3],
+            }
         rows = self.query(
             "SELECT is_pinned, notify_level, alias, description "
             "FROM room_preferences WHERE uid = ? AND room_id = ?",
             (uid, room_id),
         )
         if not rows:
-            return {"is_pinned": False, "notify_level": 0, "alias": "", "description": ""}
+            val = (False, 0, "", "")
+        else:
+            val = (bool(rows[0][0]), int(rows[0][1]), rows[0][2] or "", rows[0][3] or "")
+        self._pref_cache.put_if_fresh(key, val, token)
         return {
-            "is_pinned": bool(rows[0][0]),
-            "notify_level": int(rows[0][1]),
-            "alias": rows[0][2] or "",
-            "description": rows[0][3] or "",
+            "is_pinned": val[0],
+            "notify_level": val[1],
+            "alias": val[2],
+            "description": val[3],
         }
 
     def update_room_preference(self, uid: int, room_id: str,
@@ -997,6 +1046,9 @@ class MessagesDb(Db):
             (uid, room_id, int(bool(is_pinned)), level, str(alias) if alias is not None else "",
              str(description) if description is not None else "", time.time()),
         )
+        key = (int(uid), str(room_id))
+        self._pref_cache.invalidate(key)
+        self._pref_map_cache.invalidate(key)
         return True
 
     def _watermark_upsert(self, genuine):

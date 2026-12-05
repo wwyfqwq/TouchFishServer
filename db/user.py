@@ -1,5 +1,7 @@
 from __future__ import annotations
+from db.dialect import SQLiteDialect
 from db.tool import Db
+from hot_cache import HotCache, default_ttl_for_dialect
 from crypto import sha256, pwd_verify
 import re
 import secrets
@@ -20,6 +22,36 @@ class UserDb(Db):
     def __init__(self, hasher, path : str, port_api : int, port_tcp : int, dialect=None):
         super().__init__(path, port_api, port_tcp, dialect=dialect)
         self.hasher = hasher
+        ttl_profile = default_ttl_for_dialect(self.dialect, external_enabled=True)
+        ttl_relation = default_ttl_for_dialect(self.dialect, external_enabled=False)
+        self._uid_cache = HotCache(max_entries=10000, ttl_seconds=ttl_profile)
+        self._privacy_cache = HotCache(max_entries=10000, ttl_seconds=ttl_profile)
+        self._friend_cache = HotCache(max_entries=50000, ttl_seconds=ttl_relation)
+
+    def configure_hot_cache(self, ttl_seconds: float) -> None:
+        self._uid_cache.configure(ttl_seconds=ttl_seconds)
+        self._privacy_cache.configure(ttl_seconds=ttl_seconds)
+        if isinstance(self.dialect, SQLiteDialect):
+            self._friend_cache.configure(ttl_seconds=ttl_seconds)
+        else:
+            self._friend_cache.configure(ttl_seconds=0.0)
+
+    def hot_cache_stats(self) -> dict:
+        return {
+            "uid_query": self._uid_cache.stats(),
+            "privacy_flags": self._privacy_cache.stats(),
+            "is_friend": self._friend_cache.stats(),
+        }
+
+    def _invalidate_user_cache(self, uid: int) -> None:
+        uid = int(uid)
+        self._uid_cache.invalidate(uid)
+        self._privacy_cache.invalidate(uid)
+
+    def _invalidate_friend_cache(self, uida: int, uidb: int) -> None:
+        a, b = int(uida), int(uidb)
+        pair = (a, b) if a <= b else (b, a)
+        self._friend_cache.invalidate(pair)
     
     def verify_user(self,  uid, password):
         lst = self.uid_query(uid)
@@ -109,6 +141,7 @@ class UserDb(Db):
                             (uid, username, pwd_hash, create_time, stat),
                         )
                     self.conn.commit()
+                    self._invalidate_user_cache(uid)
                     return True
 
                 return self._execute_with_retry(operation)
@@ -120,7 +153,18 @@ class UserDb(Db):
         """
         依据 uid 查询用户基本信息
         """
-        return self.query("SELECT * FROM users WHERE uid = ?",  (uid,))
+        if isinstance(uid, bool):
+            return self.query("SELECT * FROM users WHERE uid = ?", (uid,))
+        try:
+            key = int(uid)
+        except (TypeError, ValueError):
+            return self.query("SELECT * FROM users WHERE uid = ?", (uid,))
+        found, cached, token = self._uid_cache.get_with_epoch(key)
+        if found:
+            return [tuple(r) for r in cached]
+        rows = self.query("SELECT * FROM users WHERE uid = ?", (key,))
+        self._uid_cache.put_if_fresh(key, tuple(tuple(r) for r in rows), token)
+        return rows
 
     def username_query(self, username : str):
         return self.query("SELECT * FROM users WHERE username = ?",  (username,))
@@ -945,8 +989,22 @@ class UserDb(Db):
         return self.query("SELECT * from friendship WHERE user1 = ? and user2 = ?", (uida, uidb))
 
     def is_friend(self, uida, uidb):
-        relationship = self.query_relationship(uida, uidb)
-        return bool(relationship and relationship[0][2] == 'friend')
+        if isinstance(uida, bool) or isinstance(uidb, bool):
+            relationship = self.query_relationship(uida, uidb)
+            return bool(relationship and relationship[0][2] == 'friend')
+        try:
+            a, b = int(uida), int(uidb)
+        except (TypeError, ValueError):
+            relationship = self.query_relationship(uida, uidb)
+            return bool(relationship and relationship[0][2] == 'friend')
+        pair = (a, b) if a <= b else (b, a)
+        found, cached, token = self._friend_cache.get_with_epoch(pair)
+        if found:
+            return bool(cached)
+        relationship = self.query_relationship(a, b)
+        val = bool(relationship and relationship[0][2] == 'friend')
+        self._friend_cache.put_if_fresh(pair, val, token)
+        return val
 
     def list_friend_uids(self, uid):
         """返回该用户所有好友的 uid 列表（relationship='friend' 的对端）"""
@@ -998,6 +1056,7 @@ class UserDb(Db):
                 self.cursor.execute(sql, tuple(params))
                 changed = self.cursor.rowcount == 1
                 self.conn.commit()
+                self._invalidate_friend_cache(uida, uidb)
                 return changed
             return self._execute_with_retry(operation)
     
@@ -1033,6 +1092,7 @@ class UserDb(Db):
                         (lo, hi, adder, False, False, message, now),
                     )
                     self.conn.commit()
+                    self._invalidate_friend_cache(lo, hi)
                     return 'created'
                 relationship, current_adder, blocked1, blocked2 = current
                 if relationship == 'friend':
@@ -1048,6 +1108,7 @@ class UserDb(Db):
                     (adder, message, now, lo, hi),
                 )
                 self.conn.commit()
+                self._invalidate_friend_cache(lo, hi)
                 return result
             return self._execute_with_retry(operation)
 
@@ -1099,6 +1160,7 @@ class UserDb(Db):
                          blocker == lo, blocker == hi),
                     )
                 self.conn.commit()
+                self._invalidate_friend_cache(uida, uidb)
                 return True
             return self._execute_with_retry(operation)
 
@@ -1140,6 +1202,7 @@ class UserDb(Db):
                         (lo, hi),
                     )
                 self.conn.commit()
+                self._invalidate_friend_cache(uida, uidb)
                 return True
             return self._execute_with_retry(operation)
 
@@ -1169,6 +1232,7 @@ class UserDb(Db):
                         (uida, uidb, uida, False, False),
                     )
                 self.conn.commit()
+                self._invalidate_friend_cache(uida, uidb)
                 return True
             return self._execute_with_retry(operation)
 
@@ -1186,6 +1250,7 @@ class UserDb(Db):
                 self.cursor.execute(sql, tuple(params))
                 changed = self.cursor.rowcount == 1
                 self.conn.commit()
+                self._invalidate_friend_cache(uida, uidb)
                 return changed
             return self._execute_with_retry(operation)
 
@@ -1197,6 +1262,7 @@ class UserDb(Db):
             return False
         try:
             self.execute("UPDATE users SET username = ? where uid = ?", (new_username, oped))
+            self._invalidate_user_cache(oped)
             return True
         except Exception as e:
             print(e)
@@ -1211,11 +1277,14 @@ class UserDb(Db):
                 )
                 changed = self.cursor.rowcount == 1
                 self.conn.commit()
+                if changed:
+                    self._invalidate_user_cache(uid)
                 return changed
         return self._execute_with_retry(operation)
 
     def change_auth(self, oped : int, new_auth : str):
         self.execute("UPDATE users SET stat = ? where uid = ?", (new_auth, oped))
+        self._invalidate_user_cache(oped)
 
     def activate_pending_user(self, uid: int, email: str) -> bool:
         def operation():
@@ -1226,6 +1295,8 @@ class UserDb(Db):
                 )
                 activated = self.cursor.rowcount > 0
                 self.conn.commit()
+                if activated:
+                    self._invalidate_user_cache(uid)
                 return activated
 
         return self._execute_with_retry(operation)
@@ -1235,6 +1306,7 @@ class UserDb(Db):
             return False
         try:
             self.execute("UPDATE users SET email = ? where uid = ?", (new_email, oped))
+            self._invalidate_user_cache(oped)
             return True
         except Exception as e:
             print(e)
@@ -1261,6 +1333,7 @@ class UserDb(Db):
                 if password is not _UNSET or stat is not _UNSET:
                     self._invalidate_auth_locked(uid)
                 self.conn.commit()
+                self._invalidate_user_cache(uid)
                 return True
 
             try:
@@ -1295,6 +1368,7 @@ class UserDb(Db):
                 if password is not _UNSET or stat is not _UNSET:
                     self._invalidate_auth_locked(uid)
                 self.conn.commit()
+                self._invalidate_user_cache(uid)
                 return True
 
             try:
@@ -1313,6 +1387,9 @@ class UserDb(Db):
                 self.cursor.execute("DELETE FROM user_identities WHERE uid = ?", (uid,))
                 self.cursor.execute("DELETE FROM users WHERE uid = ?", (uid,))
                 self.conn.commit()
+                self._invalidate_user_cache(uid)
+                uid_int = int(uid)
+                self._friend_cache.invalidate_predicate(lambda k: k[0] == uid_int or k[1] == uid_int)
                 return True
 
             try:
@@ -1337,6 +1414,9 @@ class UserDb(Db):
                 self.cursor.execute("DELETE FROM user_identities WHERE uid = ?", (uid,))
                 self.cursor.execute("DELETE FROM users WHERE uid = ?", (uid,))
                 self.conn.commit()
+                self._invalidate_user_cache(uid)
+                uid_int = int(uid)
+                self._friend_cache.invalidate_predicate(lambda k: k[0] == uid_int or k[1] == uid_int)
                 return True
 
             try:
@@ -1347,6 +1427,7 @@ class UserDb(Db):
     
     def change_sign(self, oped : int, new_sign : str):
         self.execute("UPDATE users SET sign = ? where uid = ?", (new_sign, oped))
+        self._invalidate_user_cache(oped)
 
     def set_public_email(self, uid : int, public : bool) -> bool:
         """设置是否对外公开邮箱"""
@@ -1354,6 +1435,7 @@ class UserDb(Db):
             "UPDATE users SET public_email = ? WHERE uid = ?",
             (1 if public else 0, uid),
         )
+        self._invalidate_user_cache(uid)
         return True
 
     def set_show_read_status(self, uid: int, show: bool) -> bool:
@@ -1362,6 +1444,7 @@ class UserDb(Db):
             "UPDATE users SET show_read_status = ? WHERE uid = ?",
             (1 if show else 0, uid),
         )
+        self._invalidate_user_cache(uid)
         return True
 
     def set_show_online_status(self, uid: int, show: bool) -> bool:
@@ -1370,6 +1453,7 @@ class UserDb(Db):
             "UPDATE users SET show_online_status = ? WHERE uid = ?",
             (1 if show else 0, uid),
         )
+        self._invalidate_user_cache(uid)
         return True
 
     def get_show_status_flags(self, uids) -> dict:
@@ -1379,23 +1463,45 @@ class UserDb(Db):
         if not uid_list:
             return {}
         result = {}
-        for i in range(0, len(uid_list), 500):
-            chunk = uid_list[i:i + 500]
+        missing = []
+        tokens = {}
+        for uid_int in uid_list:
+            found, cached, token = self._privacy_cache.get_with_epoch(uid_int)
+            if found:
+                if cached is not None:
+                    result[uid_int] = {
+                        "show_read_status": cached[0],
+                        "show_online_status": cached[1],
+                    }
+            else:
+                missing.append(uid_int)
+                tokens[uid_int] = token
+        for i in range(0, len(missing), 500):
+            chunk = missing[i:i + 500]
             placeholders = ",".join(["?"] * len(chunk))
             rows = self.query(
                 "SELECT uid, show_read_status, show_online_status FROM users "
                 "WHERE uid IN ({})".format(placeholders),
                 tuple(chunk),
             )
+            found_in_chunk = set()
             for row in rows:
-                result[int(row[0])] = {
-                    "show_read_status": bool(row[1]),
-                    "show_online_status": bool(row[2]),
+                uid_int = int(row[0])
+                flags = (bool(row[1]), bool(row[2]))
+                result[uid_int] = {
+                    "show_read_status": flags[0],
+                    "show_online_status": flags[1],
                 }
+                self._privacy_cache.put_if_fresh(uid_int, flags, tokens[uid_int])
+                found_in_chunk.add(uid_int)
+            for uid_int in chunk:
+                if uid_int not in found_in_chunk:
+                    self._privacy_cache.put_if_fresh(uid_int, None, tokens[uid_int])
         return result
 
     def change_introduction(self, oped : int, new_intro : str):
         self.execute('UPDATE users SET introduction = ? where uid = ?', (new_intro, oped))
+        self._invalidate_user_cache(oped)
 
     def get_session_stats(self):
         """

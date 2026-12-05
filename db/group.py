@@ -1,4 +1,6 @@
+from db.dialect import SQLiteDialect
 from db.tool import Db
+from hot_cache import HotCache, default_ttl_for_dialect
 import json
 import time
 
@@ -39,7 +41,36 @@ class GroupDb(Db):
     def __init__(self, path: str, port_api: int, config_reader=None, dialect=None):
         super().__init__(path, port_api, -1, dialect=dialect)
         self._config_reader = config_reader or self._default_config_reader
+        self._members_cache = HotCache(
+            max_entries=5000,
+            ttl_seconds=default_ttl_for_dialect(self.dialect, external_enabled=False),
+            max_weight=500000,
+        )
         self.create_group_table()
+
+    def configure_hot_cache(self, ttl_seconds: float) -> None:
+        if isinstance(self.dialect, SQLiteDialect):
+            self._members_cache.configure(ttl_seconds=ttl_seconds)
+        else:
+            self._members_cache.configure(ttl_seconds=0.0)
+
+    def hot_cache_stats(self) -> dict:
+        return {"group_members": self._members_cache.stats()}
+
+    def _load_group_members_snapshot(self, gid: int):
+        gid_int = int(gid)
+        found, cached, token = self._members_cache.get_with_epoch(gid_int)
+        if found:
+            return cached
+        rows = self.query(
+            "SELECT uid FROM group_members WHERE gid = ? ORDER BY join_time ASC, uid ASC",
+            (gid_int,),
+        )
+        ordered = tuple(row[0] for row in rows)
+        member_set = frozenset(ordered)
+        snapshot = (ordered, member_set)
+        self._members_cache.put_if_fresh(gid_int, snapshot, token, weight=max(1, len(ordered)))
+        return snapshot
 
     def _default_config_reader(self):
         with open("res/{}/config.json".format(self.api_pt), "r+") as f:
@@ -431,22 +462,13 @@ class GroupDb(Db):
         return groups, has_more
 
     def get_member_uids(self, gid: int) -> list:
-        rows = self.query(
-            "SELECT uid FROM group_members WHERE gid = ? ORDER BY join_time ASC, uid ASC",
-            (gid,),
-        )
-        return [row[0] for row in rows]
+        ordered, _ = self._load_group_members_snapshot(gid)
+        return list(ordered)
 
     def get_member_uids_for_sender(self, gid: int, sender_uid: int) -> list:
         """Take one snapshot of authorized recipients; fanout needs no join-time sort."""
-        rows = self.query(
-            """SELECT target.uid FROM groups g
-               JOIN group_members actor ON actor.gid = g.gid AND actor.uid = ?
-               JOIN group_members target ON target.gid = g.gid
-               WHERE g.gid = ?""",
-            (sender_uid, gid),
-        )
-        return [row[0] for row in rows]
+        ordered, member_set = self._load_group_members_snapshot(gid)
+        return list(ordered) if int(sender_uid) in member_set else []
 
     def get_admin_uids(self, gid: int) -> list:
         rows = self.query(
@@ -482,11 +504,8 @@ class GroupDb(Db):
         return rows[0][0] if rows else 0
 
     def is_member(self, gid: int, uid: int) -> bool:
-        rows = self.query(
-            "SELECT 1 FROM group_members WHERE gid = ? AND uid = ?",
-            (gid, uid),
-        )
-        return bool(rows)
+        _, member_set = self._load_group_members_snapshot(gid)
+        return int(uid) in member_set
 
     def get_group_settings(self, gid: int) -> dict:
         row = self.query(
@@ -569,6 +588,7 @@ class GroupDb(Db):
                     (gid, creater, time.time()),
                 )
                 self.conn.commit()
+                self._members_cache.invalidate(int(gid))
                 return gid
 
             return self._execute_with_retry(operation, ambiguous_is_fatal=True)
@@ -581,6 +601,7 @@ class GroupDb(Db):
                 self.cursor.execute("DELETE FROM groups WHERE gid = ?", (gid,))
                 deleted = self.cursor.rowcount > 0
                 self.conn.commit()
+                self._members_cache.invalidate(int(gid))
                 return deleted
 
             return self._execute_with_retry(operation)
@@ -610,6 +631,7 @@ class GroupDb(Db):
                     (gid, new_member, time.time()),
                 )
                 self.conn.commit()
+                self._members_cache.invalidate(int(gid))
                 return True
 
             return self._execute_with_retry(operation)
@@ -623,6 +645,8 @@ class GroupDb(Db):
                 )
                 removed = self.cursor.rowcount > 0
                 self.conn.commit()
+                if removed:
+                    self._members_cache.invalidate(int(gid))
                 return removed
 
             return self._execute_with_retry(operation)
@@ -799,6 +823,7 @@ class GroupDb(Db):
                     (rid,),
                 )
                 self.conn.commit()
+                self._members_cache.invalidate(int(gid))
                 return True
 
             return self._execute_with_retry(operation)
@@ -818,6 +843,7 @@ class GroupDb(Db):
                 )
                 self.cursor.execute("DELETE FROM group_members WHERE uid = ?", (uid,))
                 self.conn.commit()
+                self._members_cache.clear()
                 return deleted_gids
 
             return self._execute_with_retry(operation)
