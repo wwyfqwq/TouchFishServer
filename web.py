@@ -40,6 +40,7 @@ from config_utils import DEFAULT_MIN_PASSWORD_LENGTH, password_allowed
 from json_store import read_json, update_json
 from datetime import datetime
 from file_types import IMAGE_TYPES, detect_file_type, is_valid_file_hash, mime_from_name
+import oss_proxy
 import oss_store
 import external_auth_providers
 from sync_limits import SYNC_MAX_LIMIT, parse_sync_missing_sequences
@@ -5536,36 +5537,28 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         return metadata
 
     def send_blob(kind, hashes, target_path, download_name, as_attachment, mimetype):
-        options = {
-            "download_name": download_name,
-            "as_attachment": as_attachment,
-            "mimetype": mimetype,
-            "max_age": FILE_CACHE_MAX_AGE,
-        }
         try:
-            return send_file(os.path.abspath(target_path), **options)
+            return send_file(
+                os.path.abspath(target_path),
+                download_name=download_name,
+                as_attachment=as_attachment,
+                mimetype=mimetype,
+                max_age=FILE_CACHE_MAX_AGE,
+            )
         except FileNotFoundError:
             pass
 
         if not oss_store.is_oss_enabled(port_api):
             return ("", 404)
         if oss_store.get_download_mode(port_api) == "redirect":
+            # 不要传 content_type，响应类型由上传时写入的对象元数据决定
             url = oss_store.presigned_download_url(port_api, kind, hashes, download_name)
             if url:
                 return redirect(url, code=307)
-
-        temp_path = oss_store.temp_download_path(port_api, kind, hashes)
-        if not oss_store.download_from_oss(port_api, kind, hashes, temp_path):
-            return ("", 404)
-        try:
-            response = send_file(os.path.abspath(temp_path), **options)
-            # Let Flask close the file before running the cleanup callback.
-            response.direct_passthrough = False
-            response.call_on_close(lambda: oss_store.safe_remove(temp_path))
-            return response
-        except Exception:
-            oss_store.safe_remove(temp_path)
-            raise
+        return oss_proxy.stream_file(
+            flask_request, port_api, kind, hashes, download_name=download_name,
+            mimetype=mimetype, as_attachment=as_attachment, max_age=FILE_CACHE_MAX_AGE,
+        )
 
     @app.route("/file/get_file/<hashes>")
     def get_file(hashes : str):
@@ -5575,42 +5568,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return ("", 404)
         metadata = file_metadata(hashes) or {}
         download_name = metadata.get("file_name") or hashes
-        if oss_store.is_oss_enabled(port_api):
-            if oss_store.get_download_mode(port_api) == "redirect":
-                # 不要传 content_type
-                # 类型由对象元数据决定
-                url = oss_store.presigned_download_url(
-                    port_api, "file", hashes, download_name,
-                )
-                if url:
-                    return redirect(url, code=307)
-        # OSS2 模式（代理模式）
-        if oss_store.is_oss_enabled(port_api):
-            temp_path = oss_store.temp_download_path(port_api, "file", hashes)
-            try:
-                if not oss_store.download_from_oss(port_api, "file", hashes, temp_path):
-                    return ("", 404)
-                resp = send_file(
-                    temp_path,
-                    download_name=download_name,
-                    as_attachment=True,
-                    mimetype=mime_from_name(download_name),
-                    max_age=FILE_CACHE_MAX_AGE,
-                )
-                # 发送完成后立即删除本地临时文件
-                @resp.call_on_close
-                def _cleanup_temp():
-                    oss_store.safe_remove(temp_path)
-                return resp
-            except Exception:
-                oss_store.safe_remove(temp_path)
-                raise
-        return send_file(
-            "res/{}/file/{}.file".format(port_api, hashes),
-            download_name=download_name,
-            as_attachment=True,
-            mimetype=mime_from_name(download_name),
-            max_age=FILE_CACHE_MAX_AGE,
+        return send_blob(
+            "file", hashes, file.file_path(port_api, hashes),
+            download_name, True, mime_from_name(download_name),
         )
 
     @app.route("/file/get_thumbnail/<hashes>")

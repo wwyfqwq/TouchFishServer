@@ -7,8 +7,8 @@ OSS2 (阿里云对象存储) 适配模块。
   sticker/<hash>.file   （贴图文件）
 为 Object Key 存放在指定的 OSS2 Bucket 中。
 
-本地磁盘仅作为上传 / 下载的临时中转：上传时先存本地、再传 OSS、最后删本地；
-下载时先从 OSS 拉回本地临时文件（.oss_ 前缀）、发给客户端、再删除临时文件。
+本地磁盘仅作为上传及后台媒体处理的临时中转：上传时先存本地、再传 OSS、最后删本地；
+下载 API 直接通过流式代理转发字节流，不经过本地临时文件。
 """
 from __future__ import annotations
 
@@ -32,7 +32,29 @@ _config_cache = {}
 _config_cache_ttl = 60.0
 _config_lock = threading.Lock()
 
+_bucket_cache = {}
+_bucket_lock = threading.Lock()
+_slow_crc_warned = False
+_OSS_SESSION_POOL_SIZE = 32
+
 _download_locks = [threading.Lock() for _ in range(64)]
+
+
+def _has_fast_crc() -> bool:
+    """检查 crcmod C 扩展是否可用，缺失时纯 Python CRC64 会锁死 GIL 并限速。"""
+    try:
+        import crcmod._crcfunext  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_enable_crc(cfg: dict) -> bool:
+    """默认保留 OSS2 CRC64 校验；可通过 config.json 中的 oss2_enable_crc 显式开关。"""
+    explicit = cfg.get("oss2_enable_crc")
+    if explicit is not None:
+        return bool(explicit)
+    return True
 
 
 def _read_config(port_api: int) -> dict:
@@ -110,25 +132,63 @@ def public_endpoint(cfg: dict) -> str:
 
 
 def _get_bucket(port_api: int, cfg: dict = None):
-    """内网 bucket：上传、下载、head、删除都走这里。"""
+    """内网 bucket：上传、下载、head、删除都走这里（复用连接池）。"""
     if cfg is None:
         cfg = _read_config(port_api)
-    auth = oss2.Auth(cfg["oss2_authid"], cfg["oss2_authkey"])
-    return oss2.Bucket(auth, cfg["oss2_endpoint"], cfg["oss2_bucket"])
+    access_id, secret = cfg["oss2_authid"], cfg["oss2_authkey"]
+    endpoint, bucket_name = cfg["oss2_endpoint"], cfg["oss2_bucket"]
+    region = cfg.get("oss2_region") or ""
+    enable_crc = _resolve_enable_crc(cfg)
+    cache_key = (endpoint, bucket_name, region, access_id, secret, enable_crc)
+    with _bucket_lock:
+        cached = _bucket_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        global _slow_crc_warned
+        if enable_crc and not _has_fast_crc() and not _slow_crc_warned:
+            _slow_crc_warned = True
+            print(
+                "[WARN] 检测到 crcmod 缺少 C 扩展 (_crcfunext)，OSS2 CRC64 将退化为纯 Python 实现"
+                "（吞吐约 3-4 MB/s 且会占用 GIL）；建议安装带 C 扩展的 crcmod，"
+                "或按需在 config.json 中显式设置 oss2_enable_crc=false（将关闭端到端 CRC64 校验）。"
+            )
+        session_cls = getattr(oss2, "Session", None)
+        session = session_cls(pool_size=_OSS_SESSION_POOL_SIZE) if session_cls else None
+        if region:
+            bucket = oss2.Bucket(
+                oss2.AuthV4(access_id, secret),
+                endpoint,
+                bucket_name,
+                session=session,
+                enable_crc=enable_crc,
+                region=region,
+            )
+        else:
+            bucket = oss2.Bucket(
+                oss2.Auth(access_id, secret),
+                endpoint,
+                bucket_name,
+                session=session,
+                enable_crc=enable_crc,
+            )
+        _bucket_cache[cache_key] = bucket
+        return bucket
 
 
 def _get_sign_bucket(port_api: int, cfg: dict = None):
     """仅用于生成预签名 URL：公网 endpoint。
 
-    OSS V1 签名只覆盖 path 与子资源、与 host 无关，所以用公网 endpoint 签出来的
-    地址可以直接给外部客户端使用，不需要额外改写 host。
+    支持 V1（Auth）与按 ``oss2_region`` 启用的 V4（AuthV4）签名。
     """
     if cfg is None:
         cfg = _read_config(port_api)
-    auth = oss2.Auth(cfg["oss2_authid"], cfg["oss2_authkey"])
-    return oss2.Bucket(
-        auth, public_endpoint(cfg) or cfg["oss2_endpoint"], cfg["oss2_bucket"]
-    )
+    access_id, secret = cfg["oss2_authid"], cfg["oss2_authkey"]
+    endpoint = public_endpoint(cfg) or cfg["oss2_endpoint"]
+    bucket_name = cfg["oss2_bucket"]
+    region = cfg.get("oss2_region") or ""
+    if region:
+        return oss2.Bucket(oss2.AuthV4(access_id, secret), endpoint, bucket_name, region=region)
+    return oss2.Bucket(oss2.Auth(access_id, secret), endpoint, bucket_name)
 
 
 def object_key(kind: str, hashes: str) -> str:
@@ -234,8 +294,8 @@ def get_download_mode(port_api: int, cfg: dict = None) -> str:
     return mode
 
 
-def _content_disposition_value(filename: str):
-    """生成与 werkzeug send_file 完全一致的 attachment 头（含 RFC 5987 filename*）。"""
+def content_disposition_value(filename: str, *, as_attachment: bool = True):
+    """生成与 werkzeug send_file 一致的 Content-Disposition（含 RFC 5987 filename*）。"""
     try:
         from werkzeug.datastructures import Headers
         try:
@@ -246,10 +306,13 @@ def _content_disposition_value(filename: str):
             quoted = urllib.parse.quote(filename, safe="!#$&+-.^_`|~")
             names = {"filename": simple, "filename*": "UTF-8''" + quoted}
         headers = Headers()
-        headers.set("Content-Disposition", "attachment", **names)
+        headers.set("Content-Disposition", "attachment" if as_attachment else "inline", **names)
         return headers["Content-Disposition"]
     except Exception:
         return None
+
+
+_content_disposition_value = content_disposition_value
 
 
 def presigned_download_url(port_api: int, kind: str, hashes: str, filename: str = None,
@@ -281,6 +344,21 @@ def presigned_download_url(port_api: int, kind: str, hashes: str, filename: str 
     except Exception as e:
         print("[WARN] OSS2 预签名失败 ({}): {}".format(key, e))
         return ""
+
+
+def open_download(port_api: int, kind: str, hashes: str, *, metadata_only: bool = False,
+                  byte_range=None, headers=None):
+    """打开 OSS 对象流或其元数据，避免下载时落盘缓冲。"""
+    bucket = _get_bucket(port_api)
+    key = object_key(kind, hashes)
+    if metadata_only:
+        result = bucket.head_object(key, headers=headers)
+        resp = getattr(result, "resp", None)
+        raw_resp = getattr(resp, "response", None)
+        if raw_resp is not None and hasattr(raw_resp, "close"):
+            raw_resp.close()
+        return result
+    return bucket.get_object(key, byte_range=byte_range, headers=headers)
 
 
 def head_and_prefix(port_api: int, kind: str, hashes: str, length: int = 4096,

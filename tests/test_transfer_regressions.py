@@ -161,20 +161,23 @@ def test_reference_reconciliation_retires_only_old_missing_messages(store):
     assert not store.query("SELECT hash FROM file_gc")
 
 
-def test_oss_proxy_removes_local_copy_when_response_closes(store, monkeypatch, tmp_path):
+def test_oss_proxy_streams_without_local_temp_and_keeps_local_fallback(store, monkeypatch):
     payload = b"proxied file"
     hashes = file.sha256(payload)
     store.register_upload(12, hashes, "report.txt", 1.0, len(payload))
-    target = tmp_path / "oss-test.file"
+    stream = BytesIO(payload)
 
-    def download(_port, _kind, _hashes, path):
-        Path(path).write_bytes(payload)
-        return True
+    def open_download(port, kind, requested_hash, *, metadata_only=False, byte_range=None, headers=None):
+        assert (port, kind, requested_hash) == (PORT, "file", hashes)
+        assert not metadata_only
+        assert byte_range is None
+        assert headers["Accept-Encoding"] == "identity"
+        return SimpleNamespace(status=200, headers={}, content_length=len(payload),
+                               read=stream.read, close=stream.close)
 
     monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
     monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
-    monkeypatch.setattr(oss_store, "temp_download_path", lambda *_: str(target))
-    monkeypatch.setattr(oss_store, "download_from_oss", download)
+    monkeypatch.setattr(oss_store, "open_download", open_download)
     app = web.main(
         PORT, 7002, None, None, None, None, None, store,
         None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
@@ -182,20 +185,273 @@ def test_oss_proxy_removes_local_copy_when_response_closes(store, monkeypatch, t
     response = app.test_client().get(f"/file/get_file/{hashes}", buffered=False)
     try:
         assert response.status_code == 200
+        assert response.headers.get("X-Accel-Buffering") == "no"
         assert response.data == payload
-        assert target.exists()
+        assert not stream.closed
     finally:
         response.close()
-    assert not target.exists()
+    assert stream.closed
 
-    # An upload can succeed with only a local copy while OSS is unavailable.
+    # A verified local copy must be served even in redirect mode without hitting OSS.
     local = Path(file.file_path(PORT, hashes))
     local.write_bytes(payload)
     monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "redirect")
+    monkeypatch.setattr(oss_store, "presigned_download_url", lambda *_, **__: "https://oss.example.com/signed")
+
+    def unavailable(*args, **kwargs):
+        raise AssertionError("local copy should avoid calling OSS")
+
+    monkeypatch.setattr(oss_store, "open_download", unavailable)
     response = app.test_client().get(f"/file/get_file/{hashes}", buffered=True)
     assert response.status_code == 200
     assert response.data == payload
     assert local.exists()
+
+
+def test_oss_proxy_supports_range_head_and_invalid_range(store, monkeypatch):
+    payload = b"0123456789abcdef"
+    hashes = file.sha256(payload)
+    store.register_upload(12, hashes, "video.mp4", 1.0, len(payload))
+    calls = []
+
+    def open_download(port, kind, requested_hash, *, metadata_only=False, byte_range=None, headers=None):
+        calls.append((metadata_only, byte_range))
+        if metadata_only:
+            return SimpleNamespace(
+                status=200,
+                headers={"ETag": '"etag1"', "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"},
+                content_length=len(payload),
+            )
+        if byte_range is None:
+            stream = BytesIO(payload)
+            return SimpleNamespace(
+                status=200,
+                headers={"ETag": '"etag1"'},
+                content_length=len(payload),
+                read=stream.read,
+                close=stream.close,
+            )
+        start, end = byte_range
+        chunk = payload[start:end + 1]
+        stream = BytesIO(chunk)
+        return SimpleNamespace(
+            status=206,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}", "ETag": '"etag1"'},
+            content_length=len(chunk),
+            read=stream.read,
+            close=stream.close,
+        )
+
+    monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
+    monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
+    monkeypatch.setattr(oss_store, "open_download", open_download)
+    app = web.main(
+        PORT, 7002, None, None, None, None, None, store,
+        None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
+    )
+    client = app.test_client()
+
+    head_resp = client.head(f"/file/get_file/{hashes}")
+    assert head_resp.status_code == 200
+    assert head_resp.headers.get("X-Accel-Buffering") == "no"
+    assert head_resp.headers.get("Accept-Ranges") == "bytes"
+    assert head_resp.content_length == len(payload)
+
+    range_resp = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=4-9"})
+    assert range_resp.status_code == 206
+    assert range_resp.headers.get("Content-Range") == f"bytes 4-9/{len(payload)}"
+    assert range_resp.headers.get("X-Accel-Buffering") == "no"
+    assert range_resp.data == b"456789"
+
+    # Multi-range, non-bytes unit, and malformed Range must be ignored (200 full body), not 416.
+    for header_val in ("bytes=0-1, 4-5", "items=0-5", "invalid"):
+        full_resp = client.get(f"/file/get_file/{hashes}", headers={"Range": header_val})
+        assert full_resp.status_code == 200
+        assert full_resp.data == payload
+
+    bad_range = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=999-1000"})
+    assert bad_range.status_code == 416
+    assert bad_range.headers.get("Content-Range") == f"bytes */{len(payload)}"
+    assert calls == [
+        (True, None),
+        (True, None), (False, (4, 9)),
+        (False, None), (False, None), (False, None),
+        (True, None),
+    ]
+
+
+def test_oss_proxy_preserves_cache_control_on_304(store, monkeypatch):
+    payload = b"cached-blob"
+    hashes = file.sha256(payload)
+    store.register_upload(12, hashes, "doc.txt", 1.0, len(payload))
+
+    class NotModifiedError(Exception):
+        status = 304
+        headers = {"ETag": '"etag-304"', "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"}
+
+    def open_download(*args, **kwargs):
+        raise NotModifiedError()
+
+    monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
+    monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
+    monkeypatch.setattr(oss_store, "open_download", open_download)
+    app = web.main(
+        PORT, 7002, None, None, None, None, None, store,
+        None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
+    )
+    resp = app.test_client().get(
+        f"/file/get_file/{hashes}",
+        headers={"If-None-Match": '"etag-304"'},
+    )
+    assert resp.status_code == 304
+    assert resp.headers.get("ETag") == '"etag-304"'
+    cache_control = resp.headers.get("Cache-Control", "")
+    assert "public" in cache_control
+    assert "max-age=" in cache_control
+
+
+def test_oss_bucket_reuses_pool_and_respects_crc_config(monkeypatch, capsys):
+    created = []
+
+    class FakeSession:
+        def __init__(self, pool_size=None):
+            self.pool_size = pool_size
+
+    class FakeBucket:
+        def __init__(self, auth, endpoint, bucket_name, **kwargs):
+            self.auth = auth
+            self.endpoint = endpoint
+            self.bucket_name = bucket_name
+            self.kwargs = kwargs
+            created.append(self)
+
+    monkeypatch.setattr(oss_store, "_bucket_cache", {})
+    monkeypatch.setattr(oss_store, "_slow_crc_warned", False)
+    monkeypatch.setattr(oss_store, "_has_fast_crc", lambda: False)
+    monkeypatch.setattr(oss_store.oss2, "Session", FakeSession)
+    monkeypatch.setattr(oss_store.oss2, "Bucket", FakeBucket)
+
+    cfg = {
+        "storage_backend": "oss2",
+        "oss2_authid": "ak",
+        "oss2_authkey": "sk",
+        "oss2_endpoint": "https://oss-cn-shanghai-internal.aliyuncs.com",
+        "oss2_bucket": "demo-bucket",
+    }
+    first = oss_store._get_bucket(PORT, cfg)
+    second = oss_store._get_bucket(PORT, cfg)
+    assert first is second
+    assert len(created) == 1
+    assert first.kwargs["enable_crc"] is True
+    assert first.kwargs["session"].pool_size == oss_store._OSS_SESSION_POOL_SIZE
+    out1 = capsys.readouterr().out
+    assert "crcmod" in out1
+
+    # Explicit oss2_enable_crc=False creates a separate bucket and does not re-warn.
+    disabled = oss_store._get_bucket(PORT, dict(cfg, oss2_enable_crc=False))
+    assert disabled is not first
+    assert disabled.kwargs["enable_crc"] is False
+    assert capsys.readouterr().out == ""
+
+    # With fast crcmod C extension available, no slow-CRC warning is emitted.
+    monkeypatch.setattr(oss_store, "_bucket_cache", {})
+    monkeypatch.setattr(oss_store, "_slow_crc_warned", False)
+    monkeypatch.setattr(oss_store, "_has_fast_crc", lambda: True)
+    fast = oss_store._get_bucket(PORT, cfg)
+    assert fast.kwargs["enable_crc"] is True
+    assert capsys.readouterr().out == ""
+
+
+def test_oss_proxy_validates_crc_before_yielding_final_chunk(store, monkeypatch):
+    chunks = [b"chunk-one-", b"chunk-two"]
+    payload = b"".join(chunks)
+    hashes = file.sha256(payload)
+    store.register_upload(12, hashes, "crc.bin", 1.0, len(payload))
+
+    class ChunkStream:
+        def __init__(self, parts, client_crc, server_crc):
+            self.parts = list(parts)
+            self.client_crc = client_crc
+            self.server_crc = server_crc
+            self.closed = False
+
+        def read(self, _size):
+            return self.parts.pop(0) if self.parts else b""
+
+        def close(self):
+            self.closed = True
+
+    state = {"client_crc": 111, "server_crc": 222, "stream": None}
+
+    def open_download(port, kind, requested_hash, *, metadata_only=False, byte_range=None, headers=None):
+        if metadata_only:
+            return SimpleNamespace(status=200, headers={}, content_length=len(payload))
+        parts = [chunks[0][:4]] if byte_range is not None else chunks
+        length = len(parts[0]) if byte_range is not None else len(payload)
+        stream = ChunkStream(parts, state["client_crc"], state["server_crc"])
+        state["stream"] = stream
+        return SimpleNamespace(
+            status=206 if byte_range is not None else 200,
+            headers={"Content-Range": f"bytes 0-3/{len(payload)}"} if byte_range is not None else {},
+            content_length=length,
+            read=stream.read,
+            close=stream.close,
+            client_crc=stream.client_crc,
+            server_crc=stream.server_crc,
+        )
+
+    monkeypatch.setattr(oss_store, "is_oss_enabled", lambda *_: True)
+    monkeypatch.setattr(oss_store, "get_download_mode", lambda *_: "proxy")
+    monkeypatch.setattr(oss_store, "open_download", open_download)
+    app = web.main(
+        PORT, 7002, None, None, None, None, None, store,
+        None, None, SimpleNamespace(), None, jwt_secret=b"test", jwt_key_store=object(),
+    )
+    client = app.test_client()
+
+    # Full download with CRC mismatch must abort before yielding final chunk.
+    resp = client.get(f"/file/get_file/{hashes}", buffered=False)
+    received = []
+    with pytest.raises(ValueError, match="OSS CRC mismatch"):
+        for part in resp.response:
+            received.append(part)
+    resp.close()
+    assert received == [chunks[0]]
+    assert state["stream"].closed
+
+    # Full download with matching CRC yields all chunks cleanly.
+    state["client_crc"] = state["server_crc"] = 12345
+    ok_resp = client.get(f"/file/get_file/{hashes}", buffered=True)
+    assert ok_resp.status_code == 200
+    assert ok_resp.data == payload
+
+    # Partial Range download ignores full-object server_crc mismatch.
+    state["client_crc"], state["server_crc"] = 111, 222
+    range_resp = client.get(f"/file/get_file/{hashes}", headers={"Range": "bytes=0-3"})
+    assert range_resp.status_code == 206
+    assert range_resp.data == chunks[0][:4]
+
+
+def test_oss_presigned_url_uses_v4_when_region_configured():
+    cfg_v4 = {
+        "storage_backend": "oss2",
+        "oss2_authid": "test-ak",
+        "oss2_authkey": "test-sk",
+        "oss2_endpoint": "https://oss-cn-shanghai-internal.aliyuncs.com",
+        "oss2_bucket": "demo-bucket",
+        "oss2_region": "cn-shanghai",
+    }
+    url_v4 = oss_store.presigned_download_url(PORT, "file", "abc", "demo.txt", cfg=cfg_v4)
+    assert "oss-cn-shanghai.aliyuncs.com" in url_v4
+    assert "-internal" not in url_v4
+    assert "x-oss-signature-version=OSS4-HMAC-SHA256" in url_v4
+
+    cfg_v1 = dict(cfg_v4)
+    cfg_v1.pop("oss2_region")
+    url_v1 = oss_store.presigned_download_url(PORT, "file", "abc", "demo.txt", cfg=cfg_v1)
+    assert "oss-cn-shanghai.aliyuncs.com" in url_v1
+    assert "Signature=" in url_v1
+    assert "OSS4-HMAC-SHA256" not in url_v1
 
 
 def test_default_avatar_rejects_invalid_image_and_preserves_asset(tmp_path, monkeypatch):
