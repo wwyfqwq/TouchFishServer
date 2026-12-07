@@ -89,10 +89,7 @@ _DEFAULT_ENDPOINT_SCHEME = "https://"
 
 
 def _normalize_endpoint(endpoint) -> str:
-    """补全 scheme、去掉尾部斜杠。
-
-    不带 scheme 时统一补 https：预签名 URL 是直接下发到浏览器的，http 会在
-    https 页面上被当混合内容拦掉。
+    """补全 scheme、去掉尾部斜杠
     """
     if not isinstance(endpoint, str):
         return ""
@@ -115,12 +112,7 @@ def internal_endpoint(cfg: dict) -> str:
 
 
 def public_endpoint(cfg: dict) -> str:
-    """下发给客户端的预签名 URL 所用的 endpoint，必须是公网可达地址。
-
-    ``oss2_endpoint`` 常被配成 ``xxx-internal.aliyuncs.com`` 这类内网域名，
-    它只在阿里云 VPC 内可解析（公网解析到 100.64/10 段），外部客户端连不上。
-    优先读 ``oss2_public_endpoint``；未配置时从 ``oss2_endpoint`` 去掉
-    ``-internal`` 推导——这正是阿里云内网 endpoint 的公网对应形式。
+    """下发给客户端的预签名 URL 所用的 endpoint，必须是公网可达地址
     """
     configured = _normalize_endpoint(cfg.get("oss2_public_endpoint"))
     if configured:
@@ -131,14 +123,14 @@ def public_endpoint(cfg: dict) -> str:
     return _DEFAULT_ENDPOINT_SCHEME + host
 
 
-def _get_bucket(port_api: int, cfg: dict = None):
+def _get_bucket(port_api: int, cfg: dict = None, *, disable_crc: bool = False):
     """内网 bucket：上传、下载、head、删除都走这里（复用连接池）。"""
     if cfg is None:
         cfg = _read_config(port_api)
     access_id, secret = cfg["oss2_authid"], cfg["oss2_authkey"]
     endpoint, bucket_name = cfg["oss2_endpoint"], cfg["oss2_bucket"]
     region = cfg.get("oss2_region") or ""
-    enable_crc = _resolve_enable_crc(cfg)
+    enable_crc = False if disable_crc else _resolve_enable_crc(cfg)
     cache_key = (endpoint, bucket_name, region, access_id, secret, enable_crc)
     with _bucket_lock:
         cached = _bucket_cache.get(cache_key)
@@ -149,7 +141,7 @@ def _get_bucket(port_api: int, cfg: dict = None):
             _slow_crc_warned = True
             print(
                 "[WARN] 检测到 crcmod 缺少 C 扩展 (_crcfunext)，OSS2 CRC64 将退化为纯 Python 实现"
-                "（吞吐约 3-4 MB/s 且会占用 GIL）；建议安装带 C 扩展的 crcmod，"
+                "（约 3-4 MB/s 且会占用 GIL），建议安装带 C 扩展的 crcmod，"
                 "或按需在 config.json 中显式设置 oss2_enable_crc=false（将关闭端到端 CRC64 校验）。"
             )
         session_cls = getattr(oss2, "Session", None)
@@ -348,8 +340,11 @@ def presigned_download_url(port_api: int, kind: str, hashes: str, filename: str 
 
 def open_download(port_api: int, kind: str, hashes: str, *, metadata_only: bool = False,
                   byte_range=None, headers=None):
-    """打开 OSS 对象流或其元数据，避免下载时落盘缓冲。"""
-    bucket = _get_bucket(port_api)
+    """打开 OSS 对象流或其元数据，避免下载时落盘缓冲。
+
+    分片读取不参与全对象 CRC 校验，使用关闭 CRC 的 bucket 避免无意义的 CPU 消耗。
+    """
+    bucket = _get_bucket(port_api, disable_crc=byte_range is not None)
     key = object_key(kind, hashes)
     if metadata_only:
         result = bucket.head_object(key, headers=headers)

@@ -1,6 +1,8 @@
 """Stream OSS objects through the application without staging downloads on disk."""
 
 import mimetypes
+import re
+import threading
 
 from flask import Response
 from werkzeug.http import parse_date, unquote_etag
@@ -12,6 +14,44 @@ _CONDITIONAL_HEADERS = (
     "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since",
 )
 _CHUNK_SIZE = 64 * 1024
+_DEFAULT_MAX_STREAMS = 8  # config.json oss_proxy_max_streams
+_stream_slots_lock = threading.Lock()
+_stream_slots = None
+_stream_slots_limit = None
+
+
+def _get_stream_slots(port_api):
+    """Bound concurrent proxied streams so slow clients cannot exhaust waitress workers."""
+    global _stream_slots, _stream_slots_limit
+    cfg = oss_store._read_config(port_api)
+    raw = cfg.get("oss_proxy_max_streams", _DEFAULT_MAX_STREAMS) if isinstance(cfg, dict) else _DEFAULT_MAX_STREAMS
+    if isinstance(raw, bool):
+        raw = _DEFAULT_MAX_STREAMS
+    try:
+        limit = max(0, int(raw))
+    except (TypeError, ValueError):
+        limit = _DEFAULT_MAX_STREAMS
+    with _stream_slots_lock:
+        if limit != _stream_slots_limit:
+            _stream_slots_limit = limit
+            _stream_slots = threading.BoundedSemaphore(limit) if limit > 0 else None
+        return _stream_slots
+
+
+def _range_interval(selected_range, size, raw_header):
+    """Map a parsed single byte range to a satisfiable (start, stop) interval."""
+    if size is None or size <= 0:
+        return None
+    suffix_match = re.match(r"^\s*bytes\s*=\s*-(\d+)\s*$", raw_header or "", re.IGNORECASE)
+    if suffix_match:
+        # RFC 9110: an oversized suffix selects the whole representation while a
+        # zero-length suffix is unsatisfiable; werkzeug parses -N as (-N, None)
+        # and collapses -0 into an open-ended [0, length) range.
+        suffix = int(suffix_match.group(1))
+        if suffix <= 0:
+            return None
+        return (0, size) if suffix >= size else (size - suffix, size)
+    return selected_range.range_for_length(size)
 
 
 def _range_matches(request, metadata):
@@ -56,6 +96,8 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
     # The response length and range must describe the original object bytes.
     headers["Accept-Encoding"] = "identity"
     result = None
+    slots = None
+    acquired = False
     try:
         byte_range = None
         head_only = request.method == "HEAD"
@@ -73,14 +115,30 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
                 size = metadata.content_length
                 if size is None:
                     return Response(status=502)
-                interval = selected_range.range_for_length(size)
+                interval = _range_interval(selected_range, size, request.headers.get("Range", ""))
                 if interval is None:
                     return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
                 start, stop = interval
                 byte_range = (start, stop - 1)
+                etag_header = metadata.headers.get("ETag")
+                if (etag_header and not str(etag_header).lstrip().startswith("W/")
+                        and "If-Match" not in headers):
+                    # Bind the ranged GET to the object version probed by HEAD.
+                    headers["If-Match"] = etag_header
 
         if not head_only:
-            result = oss_store.open_download(port_api, kind, hashes, byte_range=byte_range, headers=headers)
+            slots = _get_stream_slots(port_api)
+            if slots is not None:
+                if not slots.acquire(blocking=False):
+                    return Response(status=503, headers={"Retry-After": "2"})
+                acquired = True
+            try:
+                result = oss_store.open_download(port_api, kind, hashes, byte_range=byte_range, headers=headers)
+            except Exception:
+                if acquired:
+                    acquired = False
+                    slots.release()
+                raise
         disposition = oss_store.content_disposition_value(download_name, as_attachment=as_attachment)
         response = Response(
             () if head_only else _chunks(result, verify_crc=byte_range is None), status=result.status,
@@ -97,9 +155,18 @@ def stream_file(request, port_api, kind, hashes, *, download_name, mimetype,
         response.cache_control.max_age = max_age
         response.headers["X-Accel-Buffering"] = "no"
         if not head_only:
+            if acquired:
+                def _release_stream_slot():
+                    nonlocal acquired
+                    if acquired:
+                        acquired = False
+                        slots.release()
+                response.call_on_close(_release_stream_slot)
             response.call_on_close(result.close)
         return response
     except Exception as error:
+        if acquired:
+            slots.release()
         if result is not None and hasattr(result, "close"):
             result.close()
         status = getattr(error, "status", None)
