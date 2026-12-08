@@ -212,7 +212,6 @@ CREATE TABLE IF NOT EXISTS punishment_migrations (
                     self._restriction_cache.invalidate(int(row[0]))
                 return changed
             return self._execute_with_retry(operation)
-        return True
 
     @staticmethod
     def is_expired(row) -> bool:

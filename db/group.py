@@ -504,6 +504,14 @@ class GroupDb(Db):
         return rows[0][0] if rows else 0
 
     def is_member(self, gid: int, uid: int) -> bool:
+        if not self._members_cache.enabled:
+            # Cache disabled (external DB): keep the indexed single-row probe
+            # instead of fetching and sorting the whole member list.
+            rows = self.query(
+                "SELECT 1 FROM group_members WHERE gid = ? AND uid = ?",
+                (gid, uid),
+            )
+            return bool(rows)
         _, member_set = self._load_group_members_snapshot(gid)
         return int(uid) in member_set
 

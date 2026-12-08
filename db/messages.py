@@ -1,4 +1,4 @@
-from db.dialect import MySQLDialect, PostgreSQLDialect
+from db.dialect import MySQLDialect, PostgreSQLDialect, SQLiteDialect
 from db.tool import Db
 from hot_cache import HotCache, default_ttl_for_dialect
 import json
@@ -949,8 +949,13 @@ class MessagesDb(Db):
         }
 
     def configure_hot_cache(self, ttl_seconds: float) -> None:
-        self._pref_cache.configure(ttl_seconds=ttl_seconds)
-        self._pref_map_cache.configure(ttl_seconds=ttl_seconds)
+        if isinstance(self.dialect, SQLiteDialect):
+            effective = ttl_seconds
+        else:
+            # External multi-instance mode keeps the documented 2s consistency cap.
+            effective = min(ttl_seconds, 2.0)
+        self._pref_cache.configure(ttl_seconds=effective)
+        self._pref_map_cache.configure(ttl_seconds=effective)
 
     def hot_cache_stats(self) -> dict:
         return {

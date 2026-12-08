@@ -29,12 +29,15 @@ class UserDb(Db):
         self._friend_cache = HotCache(max_entries=50000, ttl_seconds=ttl_relation)
 
     def configure_hot_cache(self, ttl_seconds: float) -> None:
-        self._uid_cache.configure(ttl_seconds=ttl_seconds)
-        self._privacy_cache.configure(ttl_seconds=ttl_seconds)
         if isinstance(self.dialect, SQLiteDialect):
+            profile_ttl = ttl_seconds
             self._friend_cache.configure(ttl_seconds=ttl_seconds)
         else:
+            # External multi-instance mode keeps the documented 2s consistency cap.
+            profile_ttl = min(ttl_seconds, 2.0)
             self._friend_cache.configure(ttl_seconds=0.0)
+        self._uid_cache.configure(ttl_seconds=profile_ttl)
+        self._privacy_cache.configure(ttl_seconds=profile_ttl)
 
     def hot_cache_stats(self) -> dict:
         return {

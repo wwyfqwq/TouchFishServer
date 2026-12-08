@@ -652,6 +652,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             self._proto_fix_app = proto_fix_app
             self.reverse_proxy_enabled = False
             self.proxy_count = 1
+            self.trusted_cidrs_raw = DEFAULT_TRUSTED_PROXY_CIDRS
             self.trusted_networks = parse_trusted_proxy_cidrs(DEFAULT_TRUSTED_PROXY_CIDRS)
 
         def __call__(self, environ, start_response):
@@ -681,19 +682,26 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             count = max(int(cfg.get("proxy_count", 1)), 0)
         except (TypeError, ValueError):
             count = 1
+        cidrs = cfg.get("trusted_proxy_cidrs", DEFAULT_TRUSTED_PROXY_CIDRS)
+        if (_trusted_proxy_mw.reverse_proxy_enabled == enabled
+                and _trusted_proxy_mw.proxy_count == count
+                and _trusted_proxy_mw.trusted_cidrs_raw == cidrs):
+            return
+        _trusted_proxy_mw.trusted_networks = parse_trusted_proxy_cidrs(cidrs)
+        _trusted_proxy_mw.trusted_cidrs_raw = cidrs
         _trusted_proxy_mw.reverse_proxy_enabled = enabled
         _trusted_proxy_mw.proxy_count = count
-        _trusted_proxy_mw.trusted_networks = parse_trusted_proxy_cidrs(
-            cfg.get("trusted_proxy_cidrs", DEFAULT_TRUSTED_PROXY_CIDRS)
-        )
 
     def apply_hot_cache_config(cfg):
         if "hot_cache_ttl_seconds" not in cfg:
             return
         try:
-            ttl = max(0.0, float(cfg["hot_cache_ttl_seconds"]))
+            ttl = float(cfg["hot_cache_ttl_seconds"])
         except (TypeError, ValueError):
             return
+        if ttl < 0:
+            # -1（allow_unlimited）表示不随 TTL 过期，仅由写路径失效。
+            ttl = float("inf")
         for cursor in (user_cursor, group_cursor, punishments_cursor, messages_cursor):
             if cursor is not None and hasattr(cursor, "configure_hot_cache"):
                 cursor.configure_hot_cache(ttl)

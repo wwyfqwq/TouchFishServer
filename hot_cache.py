@@ -53,6 +53,10 @@ class HotCache:
         self._invalidations = 0
         self._evictions = 0
 
+    @property
+    def enabled(self) -> bool:
+        return self.max_entries > 0 and self.ttl_seconds > 0.0
+
     def configure(self, *, ttl_seconds: float | None = None, max_entries: int | None = None) -> None:
         with self._lock:
             if ttl_seconds is not None:

@@ -141,7 +141,9 @@ def is_plaintext_allowed(
         return False
     if secret_str:
         provided = _get_header_ci(headers, "X-TF-Plaintext-Secret")
-        if not provided or not hmac.compare_digest(provided, secret_str):
+        # compare_digest rejects non-ASCII str; compare as UTF-8 bytes instead.
+        if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"), secret_str.encode("utf-8")):
             return False
     return True
 
