@@ -7397,6 +7397,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             target_uid = int(req.get("target_uid", 0)) if has_target else 0
             group_id = req.get("group_id")
             before_mid = int(req.get("before_mid", 0))
+            after_mid = int(req.get("after_mid", 0))
+            around_mid = int(req.get("around_mid", 0))
             limit = max(1, min(int(req.get("limit", 50)), 200))
             if group_id is not None:
                 group_id = int(group_id)
@@ -7425,13 +7427,15 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": "not_friends"})
 
         rows = messages_cursor.query_history(uid, target_uid,
-            before_mid=before_mid, limit=limit, group_id=group_id)
+            before_mid=before_mid, limit=limit, group_id=group_id,
+            after_mid=after_mid, around_mid=around_mid)
         records = messages_cursor.serialize_rows(rows)
         return enrich_message_files(records)
 
     @api("/message/search", methods=['POST'])
     def message_search(req):
-        """在单个会话内按关键词搜索历史消息
+        """
+        在单个会话内按关键词搜索历史消息
         """
         uid = req["uid"]
         password = req["password"]
@@ -7502,20 +7506,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     @api("/message/sync", methods=['POST'])
     def message_sync(req):
-        """增量同步某房间消息（含缺口补拉）。
-
-        请求体：
-            room_id: "U<uid>" 或 "G<gid>"
-            last_seq: 上次同步到的房间序号（可选，与 last_mid 二选一）
-            last_mid: 上次同步到的 mid（旧客户端迁移用，可选）
-            missing_sequences: [seq, ...]（可选，精确缺口）
-            missing_sequence_ranges: [{"start_seq": s, "end_seq": e}, ...]（可选）
-            capabilities: ["event_stream_v1", ...]（可选；声明后返回事件行，
-                未声明时事件行被过滤，被过滤的 seq 表现为永久空洞）
-            limit: 每批上限（默认 100，最大 200）
-
-        返回：
-            {"messages": [...], "current_seq": int, "has_more": bool}
+        """
+        增量同步某房间消息（含缺口）
         """
         try:
             uid = int(req["uid"])
@@ -7653,16 +7645,32 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 if s["uid"] in members and s["uid"] != sender_uid
             ]
             flags = user_cursor.get_show_status_flags(candidates)
-            count = sum(
-                1 for u in candidates
+            readers_uids = [
+                u for u in candidates
                 if flags.get(u, {}).get("show_read_status", True)
-            )
+            ]
+            readers = []
+            if readers_uids:
+                # 名单上限
+                capped = readers_uids[:200]
+                placeholders = ",".join("?" * len(capped))
+                name_rows = user_cursor.query(
+                    "SELECT uid, username FROM users WHERE uid IN ({})".format(
+                        placeholders),
+                    tuple(capped),
+                )
+                name_map = {row[0]: row[1] for row in name_rows}
+                readers = [
+                    {"uid": u, "name": name_map.get(u, "")}
+                    for u in capped
+                ]
             return json.dumps({
                 "success": True,
                 "room_id": room_id,
                 "mid": mid,
                 "hidden": False,
-                "read_count": count,
+                "read_count": len(readers_uids),
+                "readers": readers,
             }, ensure_ascii=False)
 
         return json.dumps({"success": False, "error": "invalid_request"})

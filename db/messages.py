@@ -419,26 +419,53 @@ class MessagesDb(Db):
                               AND messages.room_seq > room_sequences.last_seq)
         """)
 
+    _HISTORY_COLUMNS = """SELECT mid, client_mid, sender_uid, receiver_uid, group_id,
+                         content, content_type, file_hash, send_time, quote, deleted,
+                          deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq
+                  FROM messages"""
+
     def query_history(self, uid: int, target_uid: int,
                       before_mid: int = 0, limit: int = 50,
-                      group_id: int = None) -> list:
-        """返回历史消息，按 mid 倒序排列。
+                      group_id: int = None, after_mid: int = 0,
+                      around_mid: int = 0) -> list:
+        """
+        返回历史消息
 
+        三种取法（优先级 around > after > before）
         """
         room_key = self.room_key_of(uid, target_uid, group_id)
-        where = "room_key = ? AND content_type != 'event'"
-        params = [room_key]
+        base = "room_key = ? AND content_type != 'event'"
+        columns = self._HISTORY_COLUMNS
 
+        if around_mid and around_mid > 0:
+            before = self.query(
+                "{} WHERE {} AND mid <= ? ORDER BY mid DESC LIMIT ?".format(columns, base),
+                (room_key, int(around_mid), max(1, int(limit))),
+            )
+            after = self.query(
+                "{} WHERE {} AND mid > ? ORDER BY mid ASC LIMIT ?".format(columns, base),
+                (room_key, int(around_mid), max(1, int(limit))),
+            )
+            merged = list(before) + list(after)
+            merged.sort(key=lambda row: row[0])
+            return merged
+
+        if after_mid and after_mid > 0:
+            return self.query(
+                "{} WHERE {} AND mid > ? ORDER BY mid ASC LIMIT ?".format(columns, base),
+                (room_key, int(after_mid), max(1, int(limit))),
+            )
+
+        params = [room_key]
+        where = base
         if before_mid > 0:
             where += " AND mid < ?"
             params.append(before_mid)
-
-        sql = """SELECT mid, client_mid, sender_uid, receiver_uid, group_id,
-                         content, content_type, file_hash, send_time, quote, deleted,
-                          deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq
-                  FROM messages WHERE {} ORDER BY mid DESC LIMIT ?""".format(where)
         params.append(limit)
-        return self.query(sql, tuple(params))
+        return self.query(
+            "{} WHERE {} ORDER BY mid DESC LIMIT ?".format(columns, where),
+            tuple(params),
+        )
 
     def search_room_messages(self, uid: int, target_uid: int, keyword: str,
                              before_mid: int = 0, limit: int = 20,

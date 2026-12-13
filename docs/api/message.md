@@ -321,6 +321,8 @@ TFV5 的消息系统由两部分组成：
     "target_uid" : <target_uid>,
     "group_id" : <group_id>,
     "before_mid" : <before_mid>,
+    "after_mid" : <after_mid>,
+    "around_mid" : <around_mid>,
     "limit" : <limit>
 }
 ```
@@ -329,8 +331,14 @@ TFV5 的消息系统由两部分组成：
 - `<target_uid>`（私聊时必填）对方用户 uid。
 - `<group_id>`（群聊时必填）群 gid。
 - `target_uid` 和 `group_id` 通常二选一；若同时传入，当前实现优先按 `group_id` 查询群聊历史。
-- `<before_mid>`（可选，默认 `0` 即从最新开始）翻页游标，传上次返回结果中最小的 `mid`。
-- `<limit>`（可选，默认 `50`，上限 `200`）每次拉取条数。
+- `<before_mid>`（可选，默认 `0` 即从最新开始）**向旧**翻页游标，传上次返回结果中最小的 `mid`。
+- `<after_mid>`（可选，默认 `0`）**向新**翻页游标，传上次返回结果中最大的 `mid`，可用于补齐“跳转位置与最新消息之间”的空隙。
+- `<around_mid>`（可选，默认 `0`）**锚点定位**：返回该条及其之前、之后各 `<limit>` 条，可用于从搜索结果、通知、精华直接跳到中间某条。
+- `<limit>`（可选，默认 `50`，上限 `200`）每次拉取条数。`around_mid` 时表示“前后各多少条”（因此单次最多 `2 * limit` 条）。
+
+请注意，这些是不能同时使用的。
+
+优先级 `around_mid` > `after_mid` > `before_mid`。
 
 返回体：
 
@@ -359,7 +367,9 @@ TFV5 的消息系统由两部分组成：
 ]
 ```
 
-消息按 `mid` 降序排列（最新在前）。已撤回消息不会被过滤，而是按照“消息对象”一节中的脱敏规则返回占位。`quote_preview` 和 `forward_preview` 分别给出回复目标与转发来源摘要。
+返回顺序随游标而定：`before_mid` / 不带游标时按 `mid` **降序**（最新在前）。
+
+`after_mid` 与 `around_mid` 按 `mid` **升序**（便于直接接在窗口末尾）。已撤回消息不会被过滤，而是按照“消息对象”一节中的脱敏规则返回占位。`quote_preview` 和 `forward_preview` 分别给出回复目标与转发来源摘要。
 
 权限：
 
@@ -608,9 +618,14 @@ TFV5 的消息系统由两部分组成：
     "room_id" : "<room_id>",
     "mid" : <mid>,
     "hidden" : false,
-    "read_count" : <int>
+    "read_count" : <int>,
+    "readers" : [
+        {"uid" : <uid>, "name" : "<username>"}
+    ]
 }
 ```
+
+`readers` 是已读成员名单，仅包含未被脱敏的成员（同上：去掉发送者、去掉关闭「展示已读状态」者），最多返回 200 人，超出部分只在 `read_count` 中体现。**仍不提供他人的具体已读**。
 
 失败时返回 `{"success": false, "error": "<reason>"}`（如 `auth_failed`、`forbidden`、`not_found`）。
 
