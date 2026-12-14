@@ -94,7 +94,8 @@ class GroupDb(Db):
                 essence TEXT,
                 public_messages INTEGER NOT NULL DEFAULT 0,
                 searchable INTEGER NOT NULL DEFAULT 1,
-                join_policy TEXT NOT NULL DEFAULT 'approval'
+                join_policy TEXT NOT NULL DEFAULT 'approval',
+                edit_messages INTEGER NOT NULL DEFAULT 1
             )
         """)
         self.execute("""
@@ -235,6 +236,10 @@ class GroupDb(Db):
             pass
         try:
             self.execute("ALTER TABLE groups ADD COLUMN searchable INTEGER NOT NULL DEFAULT 1")
+        except Exception:
+            pass
+        try:
+            self.execute("ALTER TABLE groups ADD COLUMN edit_messages INTEGER NOT NULL DEFAULT 1")
         except Exception:
             pass
         try:
@@ -519,7 +524,7 @@ class GroupDb(Db):
         row = self.query(
             """SELECT gid, creater, groupname, enter_hint, introduction,
                       allow_direct_join, require_review, essence_enabled, public_messages,
-                      searchable, join_policy
+                      searchable, join_policy, edit_messages
                FROM groups WHERE gid = ?""",
             (gid,),
         )
@@ -534,6 +539,7 @@ class GroupDb(Db):
             "public_messages": bool(r[8]) if r[8] is not None else False,
             "searchable": bool(r[9]) if r[9] is not None else True,
             "join_policy": r[10] or DEFAULT_JOIN_POLICY,
+            "edit_messages": bool(r[11]) if r[11] is not None else True,
         }
 
     def get_essence_enabled(self, gid: int) -> bool:
@@ -717,7 +723,8 @@ class GroupDb(Db):
     def update_settings(self, gid: int, **kwargs) -> bool:
         allowed = {"groupname", "enter_hint", "introduction",
                    "allow_direct_join", "require_review", "essence_enabled",
-                   "public_messages", "searchable", "join_policy"}
+                   "public_messages", "searchable", "join_policy",
+                   "edit_messages"}
         updates = {k: v for k, v in kwargs.items() if k in allowed}
         if not updates:
             return False
@@ -738,6 +745,8 @@ class GroupDb(Db):
             updates["public_messages"] = int(updates["public_messages"])
         if "searchable" in updates:
             updates["searchable"] = int(updates["searchable"])
+        if "edit_messages" in updates:
+            updates["edit_messages"] = int(updates["edit_messages"])
         set_clause = ", ".join("{} = ?".format(k) for k in updates)
         self.execute(
             "UPDATE groups SET {} WHERE gid = ?".format(set_clause),

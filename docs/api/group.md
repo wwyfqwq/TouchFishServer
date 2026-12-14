@@ -20,6 +20,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 
 - `searchable`：群是否出现在 `/group/search`（按群名或 GID）。默认 `true`。
   设为 `false` 后群不会出现在任何搜索结果里。通过 GID 直达、邀请仍可正常打开群资料。
+- `edit_messages`：群成员能否编辑自己发出的消息。默认 `true`。关闭后该群的 `/message/edit` 一律返回 `edit_disabled`（错误码 `EDIT_DISABLED`；仍以全服 `features.chat.edit_message` 为前提）。
 - `join_policy`：进群策略。
 
 `join_policy` 取值：
@@ -156,7 +157,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 }
 ```
 
-需要操作者为该群管理员或群主（`is_admin >= 1`）。
+需要操作者为该群成员（`not_group_member` 否则）。群内任意成员均可读取完整设置（用于客户端展示/权限判断）；修改设置见下方「群设置（更新）」，仅群主可操作。
 
 返回体：
 
@@ -172,6 +173,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
     "essence_enabled" : <true_or_false>,
     "public_messages" : <true_or_false>,
     "searchable" : <true_or_false>,
+    "edit_messages" : <true_or_false>,
     "join_policy" : <join_policy>
 }
 ```
@@ -193,7 +195,8 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
     "join_policy" : <join_policy>,
     "searchable" : <true_or_false>,
     "essence_enabled" : <true_or_false>,
-    "public_messages" : <true_or_false>
+    "public_messages" : <true_or_false>,
+    "edit_messages" : <true_or_false>
 }
 ```
 
@@ -201,6 +204,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 
 - `join_policy` 非法值直接返回失败（不会部分写入），并同步派生 `allow_direct_join` / `require_review`。
 - `searchable` 只影响能否被搜索，不影响已有的邀请、GID 直达与群资料访问。
+- `edit_messages` 只影响群成员编辑**自己**消息的入口；管理员与群主同样不能编辑他人消息。
 - 兼容：仍接受 `allow_direct_join` / `require_review`；同时传 `join_policy` 时以 `join_policy` 为准。
 
 > `public_messages` 为 `true` 时允许非群成员只读查看该群历史消息。

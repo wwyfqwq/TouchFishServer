@@ -17,6 +17,7 @@ FEATURE_DEFAULTS = {
         "group_create": True,
         "friend_request": True,
         "read_receipt": True,
+        "edit_message": True,
     },
     "forum": True,
     "sticker": True,

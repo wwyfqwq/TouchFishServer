@@ -469,7 +469,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     # 写入路径
     _READONLY_BLOCKED_PATHS = frozenset({
         # 消息与会话设置
-        "/message/send", "/message/redirect", "/message/recall",
+        "/message/send", "/message/redirect", "/message/recall", "/message/edit",
         "/chat/preferences/update",
         # 好友关系
         "/friend/add_friend", "/friend/deal_ship",
@@ -6359,7 +6359,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         updates = {}
         for key in ("groupname", "enter_hint", "introduction",
                      "allow_direct_join", "require_review", "essence_enabled",
-                     "public_messages", "searchable", "join_policy"):
+                     "public_messages", "searchable", "join_policy",
+                     "edit_messages"):
             if key in req:
                 updates[key] = req[key]
         if "join_policy" in updates and updates["join_policy"] not in JOIN_POLICIES:
@@ -7363,6 +7364,71 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "message": recalled,
         }, ensure_ascii=False)
 
+    @api("/message/edit", methods=['POST'], feature=("chat", "edit_message"))
+    def edit_message(req):
+        """
+        编辑自己发出的文本消息
+        """
+        cfg = read_config()
+        try:
+            uid = int(req["uid"])
+            password = req["password"]
+            mid = int(req["mid"])
+            content = req["content"]
+        except (KeyError, TypeError, ValueError):
+            return json.dumps({"success": False, "error": "invalid_request"})
+        if not isinstance(content, str):
+            return json.dumps({"success": False, "error": "invalid_request"})
+        body = content.strip()
+        if not body:
+            return json.dumps({"success": False, "error": "invalid_request"})
+        if len(body) > int(cfg.get("max_message_length", 10000)):
+            return json.dumps({"success": False, "error": "message_too_long"})
+        if not verify_user(uid, password):
+            return json.dumps({"success": False, "error": "auth_failed"})
+
+        message = messages_cursor.get_message(mid)
+        if message is None or message.get("deleted"):
+            return json.dumps({"success": False, "error": "not_found"})
+        if int(message["sender_uid"]) != uid:
+            return json.dumps({"success": False, "error": "edit_forbidden"})
+        if message.get("content_type") != "plain":
+            return json.dumps({"success": False, "error": "not_editable"})
+
+        group_id = message.get("group_id")
+        if group_id is not None:
+            if not group_cursor.is_member(group_id, uid):
+                return json.dumps({"success": False, "error": "not_group_member"})
+            settings = group_cursor.get_group_settings(group_id)
+            if not settings.get("edit_messages", True):
+                return json.dumps({"success": False, "error": "edit_disabled"})
+
+        edited_at = time.time()
+        if not messages_cursor.edit_message(mid, uid, body, edited_at):
+            return json.dumps({"success": False, "error": "not_editable"})
+
+        updated = messages_cursor.get_message(mid)
+        event = dict(updated)
+        event["room_id"] = (
+            "G{}".format(group_id) if group_id is not None
+            else "U{}".format(updated["receiver_uid"]
+                              if updated["sender_uid"] == uid
+                              else updated["sender_uid"])
+        )
+        if group_id is not None:
+            instant_contact.push_group_edit(
+                group_cursor.get_member_uids(group_id), event)
+        else:
+            for recipient in {updated["sender_uid"], updated["receiver_uid"]}:
+                direct = dict(event)
+                direct["room_id"] = "U{}".format(
+                    updated["receiver_uid"]
+                    if recipient == updated["sender_uid"]
+                    else updated["sender_uid"])
+                instant_contact.push_edit(recipient, direct)
+        return json.dumps({"success": True, "message": updated},
+                          ensure_ascii=False)
+
     @api("/message/recalled_original", methods=['POST'])
     def recalled_message_original(req):
         try:
@@ -7402,6 +7468,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             limit = max(1, min(int(req.get("limit", 50)), 200))
             if group_id is not None:
                 group_id = int(group_id)
+            capabilities = req.get("capabilities")
+            include_events = (
+                isinstance(capabilities, list)
+                and "event_stream_v1" in capabilities
+            )
         except (ValueError, TypeError):
             return json.dumps({"success": False, "error": "invalid_request"})
 
@@ -7428,7 +7499,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
         rows = messages_cursor.query_history(uid, target_uid,
             before_mid=before_mid, limit=limit, group_id=group_id,
-            after_mid=after_mid, around_mid=around_mid)
+            after_mid=after_mid, around_mid=around_mid,
+            include_events=include_events)
         records = messages_cursor.serialize_rows(rows)
         return enrich_message_files(records)
 

@@ -43,7 +43,8 @@
             "group_chat" : <true_or_false>,
             "group_create" : <true_or_false>,
             "friend_request" : <true_or_false>,
-            "read_receipt" : <true_or_false>
+            "read_receipt" : <true_or_false>,
+            "edit_message" : <true_or_false>
         },
         "forum" : <true_or_false>,
         "sticker" : <true_or_false>,
@@ -103,7 +104,7 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 按设计，细分开关关闭后对应写操作会被服务端拒绝（错误码 `FEATURE_DISABLED_*`），客户端应据此隐藏入口；
 各端点的检查点随版本逐步接入。
 当前可开关项：`chat.private_chat`（私聊消息）、`chat.group_chat`（群消息）、`chat.group_create`（建群）、
-`chat.friend_request`（好友申请）、`chat.read_receipt`（已读回执）、`forum`（论坛写操作）、`sticker`（贴纸写操作）、
+`chat.friend_request`（好友申请）、`chat.read_receipt`（已读回执）、`chat.edit_message`（编辑已发消息）、`forum`（论坛写操作）、`sticker`（贴纸写操作）、
 `announcement`（公告写操作）、`presence`（好友在线状态）。
 
 `max_request_message_length` 为好友/入群申请留言的最大长度（默认 200）。

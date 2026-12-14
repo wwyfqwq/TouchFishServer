@@ -37,7 +37,8 @@ TFV5 的消息系统由两部分组成：
     "file" : <file_metadata_or_null>,
     "mentioned_uids" : [<uid>, ...],
     "room_key" : <room_key>,
-    "room_seq" : <room_seq>
+    "room_seq" : <room_seq>,
+    "edited_at" : <edited_at_or_null>
 }
 ```
 
@@ -57,10 +58,11 @@ TFV5 的消息系统由两部分组成：
 - `<room_id>`：聊天室标识，格式为 `"U<uid>"` 或 `"G<gid>"`。
 - `<room_key>`：房间规范化 key（私聊为排序后的 `U<min>U<max>`，群聊为 `G<gid>`），用于增量同步。
 - `<room_seq>`：房间内单调递增的消息序号（撤回与事件行也会递增），用于缺口检测与 `/message/sync` 增量同步。
+- `<edited_at>`：最后一次编辑时间。从未编辑过为 `null`。客户端应据此在气泡旁标注「已编辑」；`room_seq` **不会**因编辑而改变（否则消息会被重新排序），因此离线期间的编辑只在下次拉取历史/同步整段时可见。
 
 #### 事件行
 
-事件行（`content_type = "event"`）是房间内的**变更通知**，随消息流一起分配 `room_seq` 并只经由 `/message/sync` 下发（声明 `event_stream_v1` 能力的客户端才会收到）。它们不是用户内容，历史消息、聊天列表、引用/转发来源、@提及解析均不会出现事件行。
+事件行（`content_type = "event"`）是房间内的**变更通知**，随消息流一起分配 `room_seq`。它们不是用户内容：聊天列表、引用/转发来源、@提及解析均不会出现事件行。**声明 `event_stream_v1` 能力的客户端（`/message/sync` 与 `/message/history` 的 `capabilities` 参数）会在消息流中收到事件行**——事件行占用了 `room_seq`，若被过滤，客户端按相邻行序号差检测出的空洞将永远无法填补（表现为假「中间还有 N 条消息，点击加载」占位），因此建议所有客户端都声明该能力。客户端收到事件行后应只消费其变更语义（如标记撤回）、**不渲染任何内容**，同时把它保存在本地序列里以维持连续性。
 
 `content` 为版本化 JSON 信封：
 
@@ -323,7 +325,8 @@ TFV5 的消息系统由两部分组成：
     "before_mid" : <before_mid>,
     "after_mid" : <after_mid>,
     "around_mid" : <around_mid>,
-    "limit" : <limit>
+    "limit" : <limit>,
+    "capabilities" : ["event_stream_v1"]
 }
 ```
 
@@ -335,6 +338,7 @@ TFV5 的消息系统由两部分组成：
 - `<after_mid>`（可选，默认 `0`）**向新**翻页游标，传上次返回结果中最大的 `mid`，可用于补齐“跳转位置与最新消息之间”的空隙。
 - `<around_mid>`（可选，默认 `0`）**锚点定位**：返回该条及其之前、之后各 `<limit>` 条，可用于从搜索结果、通知、精华直接跳到中间某条。
 - `<limit>`（可选，默认 `50`，上限 `200`）每次拉取条数。`around_mid` 时表示“前后各多少条”（因此单次最多 `2 * limit` 条）。
+- `<capabilities>`（可选）客户端能力声明，语义与 `/message/sync` 相同。（推荐新版客户端申请）声明后将会返回服务端事件。
 
 请注意，这些是不能同时使用的。
 
@@ -535,6 +539,52 @@ TFV5 的消息系统由两部分组成：
 撤回是软删除：原始正文和文件哈希仍保留在数据库中；普通历史、聊天列表、回复摘要和实时事件只能看到脱敏后的撤回占位。撤回文件消息不会减少文件引用计数。
 
 撤回同时会向房间追加一条 `message.recalled` 事件行（见"事件行"），供离线/声明能力的客户端在增量同步中直接获知变更；事件行与墓碑共用同一套 `room_seq` 序列。撤回一条事件行本身会被拒绝（返回 `already_recalled`）。
+
+### 编辑消息
+
+- `^ POST /message/edit` 编辑自己发出的文本消息。
+
+受两层开关控制：全服 `features.chat.edit_message`（关闭时返回 `feature_disabled_chat_edit_message`）与群设置 `edit_messages`（关闭时返回 `edit_disabled`）。
+
+请求体：
+
+```json
+{
+    "mid" : <mid>,
+    "content" : "<new_content>"
+}
+```
+
+- `<mid>`：要编辑的消息 `mid`。
+- `<content>`：新正文，不能为空，长度受 `max_message_length` 限制（默认 10000）。
+
+返回：
+
+```json
+{
+    "success" : true,
+    "message" : <消息对象>
+}
+```
+
+- **只能编辑自己发送的消息**。
+- 只支持文本消息。
+- 已撤回的消息不能编辑（`not_found`）。
+- 群聊需为群成员（`not_group_member`），且群设置 `edit_messages` 为 `true`。
+- 编辑不会改变 `mid`、`room_seq`、`send_time`，只有 `content` 与 `edited_at` 变化。
+
+错误码（`detail_error: true` 时的规范化形式，见 [errors.md](errors.md)）：`EDIT_FORBIDDEN`（非本人消息）、`EDIT_DISABLED`（群设置关闭）、`NOT_EDITABLE`（非文本消息）、`FEATURE_DISABLED_CHAT_EDIT_MESSAGE`（全服开关关闭）、`RESOURCE_NOT_FOUND`（消息不存在或已撤回）、`PERMISSION_NOT_GROUP_MEMBER`（非群成员）、`VALIDATION_MESSAGE_TOO_LONG`（超长）。
+
+编辑成功后，服务端向会话内其他成员（群聊为全体成员，私聊为双方）推送实时事件：
+
+```json
+{
+    "type" : "MESSAGE.EDITED",
+    "message" : <消息对象>
+}
+```
+
+---
 
 ### 查看被撤回消息原文（Root）
 

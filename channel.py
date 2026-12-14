@@ -1220,15 +1220,23 @@ class InstantConnect():
         )
 
     def push_recall(self, uid : int, message : dict):
-        """实时推送消息撤回事件（MESSAGE.RECALLED），不写入 notifications"""
+        """实时推送消息撤回事件（MESSAGE.RECALLED）"""
         self.push_raw(uid, {"type": "MESSAGE.RECALLED", "message": message})
         return message
 
     def push_group_recall(self, uids, message):
         self._broadcast_raw(uids, {"type": "MESSAGE.RECALLED", "message": message})
 
+    def push_edit(self, uid: int, message: dict):
+        """实时推送消息编辑事件（MESSAGE.EDITED）"""
+        self.push_raw(uid, {"type": "MESSAGE.EDITED", "message": message})
+        return message
+
+    def push_group_edit(self, uids, message):
+        self._broadcast_raw(uids, {"type": "MESSAGE.EDITED", "message": message})
+
     def push_messages(self, uid_messages) -> list:
-        """批量实时推送消息事件（MESSAGE.NEW），不写入 notifications。"""
+        """批量实时推送消息事件（MESSAGE.NEW）"""
         if not uid_messages:
             return []
         prepared = [(int(uid), dict(message)) for uid, message in uid_messages]

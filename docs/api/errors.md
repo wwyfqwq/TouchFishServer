@@ -60,6 +60,7 @@
 | `FEATURE_DISABLED_STICKER` | Stickers are disabled on this server | 403 |
 | `FEATURE_DISABLED_ANNOUNCEMENT` | Announcements are disabled on this server | 403 |
 | `FEATURE_DISABLED_CHAT_READ_RECEIPT` | Read receipts are disabled on this server | 403 |
+| `FEATURE_DISABLED_CHAT_EDIT_MESSAGE` | Editing messages is disabled on this server | 403 |
 | `FEATURE_DISABLED_PRESENCE` | Presence is disabled on this server | 403 |
 | `RESOURCE_NOT_FOUND` | Requested resource was not found | 404 |
 | `RESOURCE_USER_NOT_FOUND` | User does not exist | 404 |
@@ -120,6 +121,9 @@
 | `STICKER_QUOTA_EXCEEDED` | Sticker storage quota has been exceeded | 507 |
 | `MESSAGE_CLIENT_MID_CONFLICT` | Message client ID conflicts with existing content | 409 |
 | `MESSAGE_ALREADY_RECALLED` | Message has already been recalled | 409 |
+| `EDIT_FORBIDDEN` | You can only edit your own messages | 403 |
+| `EDIT_DISABLED` | Editing messages is disabled in this group | 403 |
+| `NOT_EDITABLE` | This message cannot be edited | 400 |
 | `RATE_LIMITED` | Too many requests | 429 |
 | `CONFLICT` | Resource conflict | 409 |
 | `SERVER_ERROR` | Internal server error | 500 |

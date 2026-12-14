@@ -75,7 +75,8 @@ class MessagesDb(Db):
                 forwarded INTEGER NOT NULL DEFAULT -1,
                 duration INTEGER,
                 room_key TEXT,
-                room_seq INTEGER
+                room_seq INTEGER,
+                edited_at REAL
             )
         """)
         self.execute("""
@@ -151,12 +152,164 @@ class MessagesDb(Db):
                            ("file_name", "TEXT"),
                            ("forwarded", "INTEGER NOT NULL DEFAULT -1"),
                            ("duration", "INTEGER"),
-                           ("room_key", "TEXT"), ("room_seq", "INTEGER")]:
+                           ("room_key", "TEXT"), ("room_seq", "INTEGER"),
+                           ("edited_at", "REAL")]:
             try:
                 self.execute("ALTER TABLE messages ADD COLUMN {} {}".format(col, typ))
             except Exception:
                 pass
         self._backfill_room_sequences()
+        self._repair_recalled_seq_disorder()
+
+    def _repair_recalled_seq_disorder(self):
+        """修复旧版撤回行为留下的 room_seq 错位（一次性、幂等）。
+
+        旧行为把被撤回消息的 room_seq 抬到队尾，原位留下 seq 空洞，
+        客户端表现为原消息位置出现「中间还有 N 条消息」占位、列表末尾多出
+        幽灵"消息已撤回"行。
+
+        房间内 mid 单调递增，且与当初按发送顺序分配的 room_seq 一一对应，
+        因此**按 mid 重排 room_seq 即可还原每条消息发送时的原位**；
+        event 行（撤回事件）按 mid 落位，正好回到撤回发生时的位置。
+        唯一存 seq 的副作用表是 room_read_state，通过 last_read_mid 精确重映射；
+        无法按 mid 重映射的行（mid=0 的隐式水位）钳制到 max_seq。
+
+        room_sequences.last_seq 重置为重排后的 max_seq：每个修复过的房间
+        原本都会因计数器残留留下 (旧last_seq - max_seq) 个永久空洞——修复后
+        第一条新消息会跳过一段没有任何行的 seq，客户端表现为又一个无法填补的
+        「中间还有 N 条消息」。重置后新消息与现有行无缝衔接；配合
+        _advance_read_watermark_locked 对 genuine 上报按 mid 解析真实 seq，
+        旧客户端持旧编号上报也不会把新消息误判成已读。
+        """
+        with self.lock:
+            def operation():
+                affected = self.cursor.execute(
+                    """SELECT DISTINCT a.room_key FROM messages a
+                       JOIN messages b
+                         ON b.room_key = a.room_key
+                        AND b.room_seq < a.room_seq
+                        AND b.mid > a.mid
+                        AND a.content_type != ?
+                        AND b.content_type != ?""",
+                    (self.EVENT_CONTENT_TYPE, self.EVENT_CONTENT_TYPE),
+                ).fetchall()
+                if not affected:
+                    self._audit_room_seq_counters()
+                    self.conn.commit()
+                    return
+                fixed_rooms = 0
+                fixed_rows = 0
+                for (room_key,) in affected:
+                    rows = self.cursor.execute(
+                        "SELECT mid, room_seq FROM messages "
+                        "WHERE room_key = ? ORDER BY mid ASC",
+                        (room_key,),
+                    ).fetchall()
+                    seq_by_mid = {}
+                    updates = []
+                    for new_seq, (mid, old_seq) in enumerate(rows, start=1):
+                        seq_by_mid[mid] = new_seq
+                        if old_seq != new_seq:
+                            updates.append((new_seq, mid))
+                    if not updates:
+                        continue
+                    self.cursor.executemany(
+                        "UPDATE messages SET room_seq = ? WHERE mid = ?",
+                        updates,
+                    )
+                    max_seq = max(seq_by_mid.values())
+                    # 已读水位按 mid 重映射
+                    states = self.cursor.execute(
+                        "SELECT uid, last_read_seq, last_read_mid "
+                        "FROM room_read_state WHERE room_key = ?",
+                        (room_key,),
+                    ).fetchall()
+                    state_updates = []
+                    for uid, last_seq, last_mid in states:
+                        new_seq = seq_by_mid.get(last_mid)
+                        if new_seq is None:
+                            # mid=0 的隐式水位无法重映射：钳制到 max_seq，
+                            # 防止残留旧编号高于重排后的 max_seq，
+                            # 把重置计数器后的新消息误判成已读
+                            if last_seq > max_seq:
+                                state_updates.append((max_seq, uid, room_key))
+                            continue
+                        if new_seq != last_seq:
+                            state_updates.append((new_seq, uid, room_key))
+                    if state_updates:
+                        self.cursor.executemany(
+                            "UPDATE room_read_state SET last_read_seq = ? "
+                            "WHERE uid = ? AND room_key = ?",
+                            state_updates,
+                        )
+                    # 计数器重置为重排后的 max_seq，新消息无缝衔接。
+                    # 不能保留旧值：旧值 = 重排行数 + 旧版撤回挪动的行数，
+                    # 保留会在 max_seq 与旧值之间留下没有行的永久空洞。
+                    old_last = self.cursor.execute(
+                        "SELECT last_seq FROM room_sequences WHERE room_key = ?",
+                        (room_key,),
+                    ).fetchone()
+                    if old_last is None:
+                        self.cursor.execute(
+                            "INSERT INTO room_sequences (room_key, last_seq) "
+                            "VALUES (?, ?)",
+                            (room_key, max_seq),
+                        )
+                    elif old_last[0] != max_seq:
+                        self.cursor.execute(
+                            "UPDATE room_sequences SET last_seq = ? "
+                            "WHERE room_key = ?",
+                            (max_seq, room_key),
+                        )
+                    fixed_rooms += 1
+                    fixed_rows += len(updates)
+                fixed_counters = self._audit_room_seq_counters()
+                self.conn.commit()
+                if fixed_rooms:
+                    print(
+                        "[INFO] DATABASE 修复了 {} 个房间的撤回 seq 错位"
+                        "（重排 {} 行）".format(fixed_rooms, fixed_rows)
+                    )
+                if fixed_counters:
+                    print(
+                        "[INFO] DATABASE 修正了 {} 个房间的 seq 计数器残留"
+                        .format(fixed_counters)
+                    )
+            self._execute_with_retry(operation)
+
+    def _audit_room_seq_counters(self) -> int:
+        """计数器审计：已经跑过旧版修复（重排过但计数器残留）的库
+        不会再触发错位检测——单独审计 last_seq > MAX(room_seq)
+        的房间，重置计数器并钳制超范围水位，消除残留空洞。
+        系统对 messages 无硬删除，此类残留只可能来自旧版撤回行为。
+
+        必须在持有 self.lock 且位于事务中时调用。返回修正的房间数。
+        """
+        stale_counters = self.cursor.execute(
+            """SELECT s.room_key, s.last_seq,
+                      (SELECT COALESCE(MAX(room_seq), 0) FROM messages m
+                        WHERE m.room_key = s.room_key)
+               FROM room_sequences s
+               WHERE s.last_seq > (SELECT COALESCE(MAX(room_seq), 0)
+                                   FROM messages m
+                                   WHERE m.room_key = s.room_key)"""
+        ).fetchall()
+        fixed = 0
+        for room_key, _last_seq, max_seq in stale_counters:
+            if not max_seq:
+                # 空房间没有相邻行，不存在可见空洞
+                continue
+            self.cursor.execute(
+                "UPDATE room_read_state SET last_read_seq = ? "
+                "WHERE room_key = ? AND last_read_seq > ?",
+                (max_seq, room_key, max_seq),
+            )
+            self.cursor.execute(
+                "UPDATE room_sequences SET last_seq = ? WHERE room_key = ?",
+                (max_seq, room_key),
+            )
+            fixed += 1
+        return fixed
 
     def _backfill_room_sequences(self):
         """为旧数据回填 room_key / room_seq
@@ -421,20 +574,28 @@ class MessagesDb(Db):
 
     _HISTORY_COLUMNS = """SELECT mid, client_mid, sender_uid, receiver_uid, group_id,
                          content, content_type, file_hash, send_time, quote, deleted,
-                          deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq
+                          deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq,
+                          edited_at
                   FROM messages"""
 
     def query_history(self, uid: int, target_uid: int,
                       before_mid: int = 0, limit: int = 50,
                       group_id: int = None, after_mid: int = 0,
-                      around_mid: int = 0) -> list:
+                      around_mid: int = 0, include_events: bool = True) -> list:
         """
         返回历史消息
 
         三种取法（优先级 around > after > before）
         """
         room_key = self.room_key_of(uid, target_uid, group_id)
-        base = "room_key = ? AND content_type != 'event'"
+        # event 行（撤回事件等）占用了 room_seq，必须随历史一起下发，
+        # 否则客户端按相邻行 seq 差检测出的空洞永远无法填补（假"还有 N 条消息"）。
+        # 客户端对 event 行只消费不渲染。
+        # 未声明 event_stream_v1 能力的旧客户端沿用旧行为（排除事件行），
+        # 其空洞由既有的墓碑空洞处理逻辑消化（见文档 /message/sync 章节）。
+        base = "room_key = ?"
+        if not include_events:
+            base += " AND content_type != 'event'"
         columns = self._HISTORY_COLUMNS
 
         if around_mid and around_mid > 0:
@@ -559,12 +720,12 @@ class MessagesDb(Db):
     _COLUMNS = ["mid", "client_mid", "sender_uid", "receiver_uid", "group_id",
                   "content", "content_type", "file_hash", "send_time", "quote", "deleted",
                   "deleted_at", "deleted_by", "file_name", "forwarded", "duration",
-                  "room_key", "room_seq"]
+                  "room_key", "room_seq", "edited_at"]
 
     _SELECT_ALL = ("SELECT mid, client_mid, sender_uid, receiver_uid, group_id,"
                    " content, content_type, file_hash, send_time, quote, deleted,"
                    " deleted_at, deleted_by, file_name, forwarded, duration,"
-                   " room_key, room_seq"
+                   " room_key, room_seq, edited_at"
                    " FROM messages")
 
     @staticmethod
@@ -672,7 +833,8 @@ class MessagesDb(Db):
             quote_rows = self.query(
                 """SELECT mid, client_mid, sender_uid, receiver_uid, group_id,
                           content, content_type, file_hash, send_time, quote, deleted,
-                           deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq
+                           deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq,
+                           edited_at
                    FROM messages WHERE mid IN ({})""".format(placeholders),
                 tuple(quote_mids),
             )
@@ -815,7 +977,8 @@ class MessagesDb(Db):
         rows = self.query(
             """SELECT mid, client_mid, sender_uid, receiver_uid, group_id,
                        content, content_type, file_hash, send_time, quote, deleted,
-                        deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq
+                        deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq,
+                        edited_at
                       FROM messages WHERE mid IN ({})""".format(placeholders),
             tuple(mids),
         )
@@ -825,7 +988,8 @@ class MessagesDb(Db):
         rows = self.query(
             """SELECT mid, client_mid, sender_uid, receiver_uid, group_id,
                        content, content_type, file_hash, send_time, quote, deleted,
-                        deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq
+                        deleted_at, deleted_by, file_name, forwarded, duration, room_key, room_seq,
+                        edited_at
                       FROM messages WHERE mid = ?""",
             (mid,),
         )
@@ -883,8 +1047,39 @@ class MessagesDb(Db):
         )
         return self._redact_recalled(dict(zip(self._COLUMNS, rows[0]))) if rows else None
 
+    def edit_message(self, mid: int, sender_uid: int, content: str,
+                     edited_at: float) -> bool:
+        """改自己的消息正文。
+
+        **不动 `room_seq`**：它是排序键，抬一下这条消息就会跑到列表末尾。
+        代价是离线客户端走增量同步时看不到这次编辑（下次拉历史才更新），
+        在线客户端靠 `message.edited` 实时事件拿到新内容。
+        """
+        with self.lock:
+            def operation():
+                self.cursor.execute(
+                    """UPDATE messages SET content = ?, edited_at = ?
+                       WHERE mid = ? AND sender_uid = ? AND deleted = 0
+                         AND content_type = 'plain'""",
+                    (content, edited_at, mid, sender_uid),
+                )
+                changed = self.cursor.rowcount
+                self.conn.commit()
+                return changed > 0
+
+            return self._execute_with_retry(operation)
+
     def recall_message(self, mid: int, deleted_by: int, emit_event: bool = True) -> int:
         """撤回消息
+
+        **不动 `room_seq`**（与 edit_message 同理由）：
+
+        曾经的实现把被撤回消息的 room_seq 抬到最新，让任何重新拉取该行的
+        客户端（历史分页 / 补洞 / 冷启动全量）都看到它"挪"到列表末尾，
+        原位留下一个永远无法填上的 seq 空洞——客户端表现为原消息位置出现
+        「中间还有 N 条消息」占位，而列表末尾多出一个幽灵"消息已撤回"行。
+        撤回的同步可见性由紧随其后的 event 行（占新 seq）承担，
+        在线客户端另靠 MESSAGE.RECALLED 实时事件，不需要挪行。
         """
         with self.lock:
             def operation():
@@ -897,11 +1092,11 @@ class MessagesDb(Db):
                     self.conn.commit()
                     return 0
                 room_key, receiver_uid, group_id = row
-                room_seq = self._allocate_room_sequences_locked(room_key, 2 if emit_event else 1)
+                room_seq = self._allocate_room_sequences_locked(room_key, 1 if emit_event else 0)
                 self.cursor.execute(
-                    """UPDATE messages SET deleted = 1, deleted_at = ?, deleted_by = ?,
-                       room_seq = ? WHERE mid = ? AND deleted = 0""",
-                    (time.time(), deleted_by, room_seq, mid),
+                    """UPDATE messages SET deleted = 1, deleted_at = ?, deleted_by = ?
+                       WHERE mid = ? AND deleted = 0""",
+                    (time.time(), deleted_by, mid),
                 )
                 if self.cursor.rowcount == 0:
                     self.conn.rollback()
@@ -914,7 +1109,7 @@ class MessagesDb(Db):
                             VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, -1, NULL, -1, NULL, ?, ?)""",
                         (deleted_by, receiver_uid, group_id,
                          self.build_event_content("message.recalled", target_mid=mid),
-                         self.EVENT_CONTENT_TYPE, time.time(), room_key, room_seq + 1),
+                         self.EVENT_CONTENT_TYPE, time.time(), room_key, room_seq),
                     )
                 self.conn.commit()
                 return room_seq
@@ -1108,9 +1303,22 @@ class MessagesDb(Db):
     def _advance_read_watermark_locked(self, uid: int, room_key: str,
                                        seq: int, mid: int,
                                        genuine: bool = True) -> bool:
-        """Sequence comparisons and updates run atomically across server processes."""
+        """Sequence comparisons and updates run atomically across server processes.
+
+        genuine 上报（带 mid）按 mid 解析消息的**当前** room_seq，
+        不信任客户端上报的 seq：seq 重排（撤回修复迁移）后旧客户端仍持
+        旧编号，直接存储会让重置计数器后的新消息被误判成已读。
+        mid 查不到时退回上报值（保持对边界情况的容忍）。
+        """
         if not seq or seq <= 0:
             return False
+        if genuine and int(mid or 0) > 0:
+            row = self.cursor.execute(
+                "SELECT room_seq FROM messages WHERE mid = ? AND room_key = ?",
+                (mid, room_key),
+            ).fetchone()
+            if row and row[0]:
+                seq = row[0]
         self.cursor.execute(
             self._explicit_watermark if genuine else self._implicit_watermark,
             (uid, room_key, seq, mid if genuine else 0, time.time()),
