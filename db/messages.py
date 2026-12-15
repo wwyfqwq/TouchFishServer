@@ -14,6 +14,10 @@ class MessagesDb(Db):
     # 占 room_seq
     EVENT_CONTENT_TYPE = "event"
     EVENT_VERSION = 1
+    # 兼容：seq 空间抬升基准
+    SEQ_COMPAT_LIFT_BASE = 1_000_000_000
+    LIFT_EVENT_SEQ_MIGRATION = "lift_event_room_sequences_v1"
+    RECALL_SEQ_REPAIR_MIGRATION = "repair_recalled_seq_disorder_v1"
 
     def __init__(self, path: str, port_api: int, dialect=None):
         super().__init__(path, port_api, -1, dialect=dialect)
@@ -147,6 +151,7 @@ class MessagesDb(Db):
 
     def _migrate(self):
         """尝试修复db"""
+        started = time.time()
         for col, typ in [("group_id", "INTEGER"), ("client_mid", "TEXT"),
                          ("deleted_at", "REAL"), ("deleted_by", "INTEGER"),
                            ("file_name", "TEXT"),
@@ -160,43 +165,52 @@ class MessagesDb(Db):
                 pass
         self._backfill_room_sequences()
         self._repair_recalled_seq_disorder()
+        self._lift_event_room_sequences()
+        elapsed_ms = int((time.time() - started) * 1000)
+        if elapsed_ms >= 50:
+            print("[INFO] DATABASE 启动迁移检查耗时 {} ms".format(elapsed_ms))
 
-    def _repair_recalled_seq_disorder(self):
-        """修复旧版撤回行为留下的 room_seq 错位（一次性、幂等）。
-
-        旧行为把被撤回消息的 room_seq 抬到队尾，原位留下 seq 空洞，
-        客户端表现为原消息位置出现「中间还有 N 条消息」占位、列表末尾多出
-        幽灵"消息已撤回"行。
-
-        房间内 mid 单调递增，且与当初按发送顺序分配的 room_seq 一一对应，
-        因此**按 mid 重排 room_seq 即可还原每条消息发送时的原位**；
-        event 行（撤回事件）按 mid 落位，正好回到撤回发生时的位置。
-        唯一存 seq 的副作用表是 room_read_state，通过 last_read_mid 精确重映射；
-        无法按 mid 重映射的行（mid=0 的隐式水位）钳制到 max_seq。
-
-        room_sequences.last_seq 重置为重排后的 max_seq：每个修复过的房间
-        原本都会因计数器残留留下 (旧last_seq - max_seq) 个永久空洞——修复后
-        第一条新消息会跳过一段没有任何行的 seq，客户端表现为又一个无法填补的
-        「中间还有 N 条消息」。重置后新消息与现有行无缝衔接；配合
-        _advance_read_watermark_locked 对 genuine 上报按 mid 解析真实 seq，
-        旧客户端持旧编号上报也不会把新消息误判成已读。
+    def _repair_recalled_seq_disorder(self, force: bool = False):
         """
+        修复旧版撤回行为留下的 room_seq 错位
+        """
+        migration = self.RECALL_SEQ_REPAIR_MIGRATION
         with self.lock:
             def operation():
-                affected = self.cursor.execute(
-                    """SELECT DISTINCT a.room_key FROM messages a
-                       JOIN messages b
-                         ON b.room_key = a.room_key
-                        AND b.room_seq < a.room_seq
-                        AND b.mid > a.mid
-                        AND a.content_type != ?
-                        AND b.content_type != ?""",
-                    (self.EVENT_CONTENT_TYPE, self.EVENT_CONTENT_TYPE),
+                self.cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                    "name TEXT PRIMARY KEY, applied_at REAL NOT NULL)")
+                if not force:
+                    self.cursor.execute(
+                        "SELECT 1 FROM schema_migrations WHERE name = ?",
+                        (migration,),
+                    )
+                    if self.cursor.fetchone() is not None:
+                        self.conn.commit()
+                        return
+                # 线性检测
+                scan = self.cursor.execute(
+                    "SELECT room_key, mid FROM messages "
+                    "WHERE content_type != ? AND room_key IS NOT NULL "
+                    "ORDER BY room_key ASC, room_seq ASC, mid ASC",
+                    (self.EVENT_CONTENT_TYPE,),
                 ).fetchall()
-                if not affected:
-                    self._audit_room_seq_counters()
-                    self.conn.commit()
-                    return
+                affected = []
+                seen_max_mid = None
+                prev_room = None
+                flagged_room = None
+                for room_key, mid in scan:
+                    if room_key != prev_room:
+                        prev_room = room_key
+                        seen_max_mid = mid
+                        flagged_room = None
+                        continue
+                    if seen_max_mid is not None and mid < seen_max_mid:
+                        if flagged_room != room_key:
+                            flagged_room = room_key
+                            affected.append((room_key,))
+                    elif seen_max_mid is not None and mid > seen_max_mid:
+                        seen_max_mid = mid
                 fixed_rooms = 0
                 fixed_rows = 0
                 for (room_key,) in affected:
@@ -228,9 +242,7 @@ class MessagesDb(Db):
                     for uid, last_seq, last_mid in states:
                         new_seq = seq_by_mid.get(last_mid)
                         if new_seq is None:
-                            # mid=0 的隐式水位无法重映射：钳制到 max_seq，
-                            # 防止残留旧编号高于重排后的 max_seq，
-                            # 把重置计数器后的新消息误判成已读
+                            # mid=0 的隐式水位无法重映射
                             if last_seq > max_seq:
                                 state_updates.append((max_seq, uid, room_key))
                             continue
@@ -242,9 +254,7 @@ class MessagesDb(Db):
                             "WHERE uid = ? AND room_key = ?",
                             state_updates,
                         )
-                    # 计数器重置为重排后的 max_seq，新消息无缝衔接。
-                    # 不能保留旧值：旧值 = 重排行数 + 旧版撤回挪动的行数，
-                    # 保留会在 max_seq 与旧值之间留下没有行的永久空洞。
+                    # 计数器重置为重排后的 max_seq
                     old_last = self.cursor.execute(
                         "SELECT last_seq FROM room_sequences WHERE room_key = ?",
                         (room_key,),
@@ -264,6 +274,11 @@ class MessagesDb(Db):
                     fixed_rooms += 1
                     fixed_rows += len(updates)
                 fixed_counters = self._audit_room_seq_counters()
+                self.cursor.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (name, applied_at) "
+                    "VALUES (?, ?)",
+                    (migration, time.time()),
+                )
                 self.conn.commit()
                 if fixed_rooms:
                     print(
@@ -278,12 +293,8 @@ class MessagesDb(Db):
             self._execute_with_retry(operation)
 
     def _audit_room_seq_counters(self) -> int:
-        """计数器审计：已经跑过旧版修复（重排过但计数器残留）的库
-        不会再触发错位检测——单独审计 last_seq > MAX(room_seq)
-        的房间，重置计数器并钳制超范围水位，消除残留空洞。
-        系统对 messages 无硬删除，此类残留只可能来自旧版撤回行为。
-
-        必须在持有 self.lock 且位于事务中时调用。返回修正的房间数。
+        """
+        计数器审计
         """
         stale_counters = self.cursor.execute(
             """SELECT s.room_key, s.last_seq,
@@ -310,6 +321,93 @@ class MessagesDb(Db):
             )
             fixed += 1
         return fixed
+
+    def _lift_event_room_sequences(self):
+        """
+        [兼容] 把含事件房间的 room_seq 整体抬升
+        """
+        base = self.SEQ_COMPAT_LIFT_BASE
+        migration = self.LIFT_EVENT_SEQ_MIGRATION
+        with self.lock:
+            def operation():
+                self.cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                    "name TEXT PRIMARY KEY, applied_at REAL NOT NULL)")
+                self.cursor.execute(
+                    "SELECT 1 FROM schema_migrations WHERE name = ?",
+                    (migration,))
+                if self.cursor.fetchone() is not None:
+                    self.conn.commit()
+                    return
+                rooms = self.cursor.execute(
+                    "SELECT DISTINCT room_key FROM messages "
+                    "WHERE content_type = ?",
+                    (self.EVENT_CONTENT_TYPE,),
+                ).fetchall()
+                shifted = 0
+                for (room_key,) in rooms:
+                    rows = self.cursor.execute(
+                        "SELECT mid FROM messages WHERE room_key = ? "
+                        "ORDER BY mid ASC",
+                        (room_key,),
+                    ).fetchall()
+                    if not rows:
+                        continue
+                    seq_by_mid = {
+                        mid: base + idx
+                        for idx, (mid,) in enumerate(rows, start=1)
+                    }
+                    max_seq = base + len(rows)
+                    self.cursor.executemany(
+                        "UPDATE messages SET room_seq = ? WHERE mid = ?",
+                        [(seq, mid) for mid, seq in seq_by_mid.items()],
+                    )
+                    states = self.cursor.execute(
+                        "SELECT uid, last_read_mid FROM room_read_state "
+                        "WHERE room_key = ?",
+                        (room_key,),
+                    ).fetchall()
+                    state_updates = []
+                    for uid, last_mid in states:
+                        new_seq = seq_by_mid.get(last_mid)
+                        if new_seq is not None:
+                            state_updates.append((new_seq, uid, room_key))
+                    if state_updates:
+                        self.cursor.executemany(
+                            "UPDATE room_read_state SET last_read_seq = ? "
+                            "WHERE uid = ? AND room_key = ?",
+                            state_updates,
+                        )
+                    old = self.cursor.execute(
+                        "SELECT last_seq FROM room_sequences "
+                        "WHERE room_key = ?",
+                        (room_key,),
+                    ).fetchone()
+                    if old is None:
+                        self.cursor.execute(
+                            "INSERT INTO room_sequences (room_key, last_seq) "
+                            "VALUES (?, ?)",
+                            (room_key, max_seq),
+                        )
+                    else:
+                        self.cursor.execute(
+                            "UPDATE room_sequences SET last_seq = ? "
+                            "WHERE room_key = ?",
+                            (max_seq, room_key),
+                        )
+                    shifted += 1
+                self.cursor.execute(
+                    "INSERT INTO schema_migrations (name, applied_at) "
+                    "VALUES (?, ?)",
+                    (migration, time.time()),
+                )
+                self.conn.commit()
+                if shifted:
+                    print(
+                        "[INFO] DATABASE 为 {} 个含事件行的房间抬升 seq 空间到高位"
+                        "（兼容旧客户端单调）".format(shifted)
+                    )
+            self._execute_with_retry(operation)
 
     def _backfill_room_sequences(self):
         """为旧数据回填 room_key / room_seq

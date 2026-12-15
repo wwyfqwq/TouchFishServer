@@ -15,20 +15,132 @@ FEATURE_DEFAULTS = {
         "private_chat": True,
         "group_chat": True,
         "group_create": True,
+        # 入群申请 / 受邀入群
+        "group_join": True,
+        # 群设置、管理员、精华、置顶、踢人、转让、解散
+        "group_manage": True,
+        # 历史键，暂时不管了
         "friend_request": True,
         "read_receipt": True,
         "edit_message": True,
+        # 撤回
+        "recall_message": True,
     },
-    "forum": True,
-    "sticker": True,
-    "announcement": True,
+    "friend": {
+        # 拉黑 / 取消拉黑 / 黑名单列表
+        "block": True,
+    },
     "presence": True,
+    "forum": True,
+    "forum_ops": {
+        "create": True,
+        "post": True,
+        "comment": True,
+        # 删版块/删帖/删评论/审核/置顶/成员管理
+        "moderate": True,
+    },
+    "sticker": True,
+    "sticker_ops": {
+        # 新建/改名/删除/排序贴图包与贴图
+        "create": True,
+        # 上传贴图图片本体
+        "upload": True,
+    },
+    "announcement": True,
     "tickets": {
         "report": True,
         "consult": True,
         "appeal": True,
     },
+    "files": {
+        # 上传/秒传/分片/认领文件
+        "upload": True,
+        # 用户、群、版块、默认头像与站点 Logo
+        "avatar": True,
+    },
+    "search": {
+        "message": True,
+        "user": True,
+        "group": True,
+    },
 }
+
+
+def _feature_default(key):
+    """按点分路径取默认值"""
+    node = FEATURE_DEFAULTS
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node if isinstance(node, bool) else None
+
+
+def _spec(key, section, parent=None):
+    """
+    构造开关元数据
+    """
+    default = _feature_default(key)
+    if default is None:
+        raise ValueError("feature spec refers to unknown key: {}".format(key))
+    item = {"key": key, "section": section, "default": default}
+    if parent:
+        item["parent"] = parent
+    return item
+
+
+# 开关元数据
+FEATURE_SPEC = [
+    _spec("chat.private_chat", "chat"),
+    _spec("chat.group_chat", "chat"),
+    _spec("chat.group_create", "chat"),
+    _spec("chat.group_join", "chat", parent="chat.group_chat"),
+    _spec("chat.group_manage", "chat", parent="chat.group_chat"),
+    _spec("chat.edit_message", "chat"),
+    _spec("chat.recall_message", "chat"),
+    _spec("chat.read_receipt", "chat"),
+    _spec("chat.friend_request", "friend"),
+    _spec("friend.block", "friend"),
+    _spec("presence", "presence"),
+    _spec("forum", "forum"),
+    _spec("forum_ops.create", "forum", parent="forum"),
+    _spec("forum_ops.post", "forum", parent="forum"),
+    _spec("forum_ops.comment", "forum", parent="forum"),
+    _spec("forum_ops.moderate", "forum", parent="forum"),
+    _spec("sticker", "sticker"),
+    _spec("sticker_ops.create", "sticker", parent="sticker"),
+    _spec("sticker_ops.upload", "sticker", parent="sticker"),
+    _spec("announcement", "announcement"),
+    _spec("tickets.report", "tickets"),
+    _spec("tickets.consult", "tickets"),
+    _spec("tickets.appeal", "tickets"),
+    _spec("files.upload", "files"),
+    _spec("files.avatar", "files"),
+    _spec("search.message", "search"),
+    _spec("search.user", "search"),
+    _spec("search.group", "search"),
+]
+
+# 父开关索引
+FEATURE_PARENTS = {
+    item["key"]: item["parent"] for item in FEATURE_SPEC if item.get("parent")
+}
+
+
+def feature_spec():
+    """下发用元数据副本"""
+    return [dict(item) for item in FEATURE_SPEC]
+
+
+def _merge_defaults(defaults, raw):
+    """把用户配置按默认树深合并"""
+    if not isinstance(defaults, dict):
+        return raw if isinstance(raw, bool) else defaults
+    raw = raw if isinstance(raw, dict) else {}
+    merged = {}
+    for key, default in defaults.items():
+        merged[key] = _merge_defaults(default, raw.get(key))
+    return merged
 
 
 def get_features(cfg) -> dict:
@@ -38,35 +150,39 @@ def get_features(cfg) -> dict:
     raw = cfg.get("features") if isinstance(cfg, dict) else None
     if not isinstance(raw, dict):
         raw = {}
-    merged = {}
-    for key, default in FEATURE_DEFAULTS.items():
-        if isinstance(default, dict):
-            sub = raw.get(key)
-            sub = sub if isinstance(sub, dict) else {}
-            merged[key] = {
-                leaf: (sub.get(leaf) if isinstance(sub.get(leaf), bool) else leaf_default)
-                for leaf, leaf_default in default.items()
-            }
-        else:
-            value = raw.get(key)
-            merged[key] = value if isinstance(value, bool) else default
-    return merged
+    return _merge_defaults(FEATURE_DEFAULTS, raw)
+
+
+def _read_feature(cfg, key):
+    """按点分路径读显式值"""
+    node = cfg.get("features") if isinstance(cfg, dict) else None
+    for part in key.split("."):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node if isinstance(node, bool) else None
 
 
 def feature_gate(cfg, *path) -> bool:
     """
-    按嵌套路径读取功能开关，缺键类型不对时 1111
+    按路径读取功能开关，并向上检查父开关
     """
-    defaults = FEATURE_DEFAULTS
-    value = cfg.get("features") if isinstance(cfg, dict) else None
-    for part in path:
-        if not isinstance(defaults, dict) or part not in defaults:
-            return True
-        defaults = defaults[part]
-        value = value.get(part) if isinstance(value, dict) else None
-    if isinstance(defaults, bool):
-        return value if isinstance(value, bool) else defaults
-    return True
+    key = ".".join(str(part) for part in path)
+    default = _feature_default(key)
+    if default is None:
+        return True
+    cursor = key
+    seen = set()
+    explicit_leaf = None
+    while cursor and cursor not in seen:
+        seen.add(cursor)
+        value = _read_feature(cfg, cursor)
+        if value is False:
+            return False
+        if cursor == key:
+            explicit_leaf = value
+        cursor = FEATURE_PARENTS.get(cursor)
+    return default if explicit_leaf is None else explicit_leaf
 
 
 def merge_features(current, incoming) -> dict:
@@ -76,23 +192,22 @@ def merge_features(current, incoming) -> dict:
     if not isinstance(incoming, dict):
         raise ValueError("features must be an object")
     merged = get_features({"features": current})
-    for key, value in incoming.items():
-        if key not in FEATURE_DEFAULTS:
-            raise ValueError("unknown feature key: {}".format(key))
-        default = FEATURE_DEFAULTS[key]
-        if isinstance(default, dict):
-            if not isinstance(value, dict):
-                raise ValueError("feature group must be an object: {}".format(key))
-            for leaf, leaf_value in value.items():
-                if leaf not in default:
-                    raise ValueError("unknown feature key: {}.{}".format(key, leaf))
-                if not isinstance(leaf_value, bool):
-                    raise ValueError("feature value must be boolean: {}.{}".format(key, leaf))
-                merged[key][leaf] = leaf_value
-        else:
-            if not isinstance(value, bool):
-                raise ValueError("feature value must be boolean: {}".format(key))
-            merged[key] = value
+
+    def apply(target, defaults, payload, prefix):
+        for key, value in payload.items():
+            if not isinstance(defaults, dict) or key not in defaults:
+                raise ValueError("unknown feature key: {}".format(prefix + key))
+            default = defaults[key]
+            if isinstance(default, dict):
+                if not isinstance(value, dict):
+                    raise ValueError("feature group must be an object: {}".format(prefix + key))
+                apply(target.setdefault(key, {}), default, value, prefix + key + ".")
+            else:
+                if not isinstance(value, bool):
+                    raise ValueError("feature value must be boolean: {}".format(prefix + key))
+                target[key] = value
+
+    apply(merged, FEATURE_DEFAULTS, incoming, "")
     return merged
 
 

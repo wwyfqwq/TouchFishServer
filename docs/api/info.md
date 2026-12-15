@@ -42,15 +42,42 @@
             "private_chat" : <true_or_false>,
             "group_chat" : <true_or_false>,
             "group_create" : <true_or_false>,
+            "group_join" : <true_or_false>,
+            "group_manage" : <true_or_false>,
             "friend_request" : <true_or_false>,
             "read_receipt" : <true_or_false>,
-            "edit_message" : <true_or_false>
+            "edit_message" : <true_or_false>,
+            "recall_message" : <true_or_false>
         },
+        "friend" : { "block" : <true_or_false> },
         "forum" : <true_or_false>,
+        "forum_ops" : {
+            "create" : <true_or_false>,
+            "post" : <true_or_false>,
+            "comment" : <true_or_false>,
+            "moderate" : <true_or_false>
+        },
         "sticker" : <true_or_false>,
+        "sticker_ops" : { "create" : <true_or_false>, "upload" : <true_or_false> },
         "announcement" : <true_or_false>,
+        "tickets" : {
+            "report" : <true_or_false>,
+            "consult" : <true_or_false>,
+            "appeal" : <true_or_false>
+        },
+        "files" : { "upload" : <true_or_false>, "avatar" : <true_or_false> },
+        "search" : {
+            "message" : <true_or_false>,
+            "user" : <true_or_false>,
+            "group" : <true_or_false>
+        },
         "presence" : <true_or_false>
     },
+    "feature_spec" : [
+        {"key" : "chat.private_chat", "section" : "chat", "default" : true},
+        {"key" : "forum_ops.post", "section" : "forum", "default" : true, "parent" : "forum"},
+        ...
+    ],
     "min_group_name_length" : <min_group_name_length>,
     "max_group_name_length" : <max_group_name_length>,
     "port_api" : <port_api>,
@@ -101,11 +128,33 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 详见[账号文档](auth.md)的「本服作为签发方（非对称 JWT / JWKS / Discovery）」。
 
 `features` 为服务器功能开关的当前值（在实例 config.json 的 `features` 中配置，缺省全部开启）。
-按设计，细分开关关闭后对应写操作会被服务端拒绝（错误码 `FEATURE_DISABLED_*`），客户端应据此隐藏入口；
-各端点的检查点随版本逐步接入。
-当前可开关项：`chat.private_chat`（私聊消息）、`chat.group_chat`（群消息）、`chat.group_create`（建群）、
-`chat.friend_request`（好友申请）、`chat.read_receipt`（已读回执）、`chat.edit_message`（编辑已发消息）、`forum`（论坛写操作）、`sticker`（贴纸写操作）、
-`announcement`（公告写操作）、`presence`（好友在线状态）。
+细分开关关闭后对应操作会被服务端拒绝（错误码 `FEATURE_DISABLED_*`），客户端应据此隐藏入口。
+
+数据形状是嵌套布尔树。
+
+开关清单（`config_utils.FEATURE_DEFAULTS` 与 `FEATURE_SPEC` 是唯一事实来源，新增开关必须同时登记两处）：
+
+| 路径 | 含义 |
+| --- | --- |
+| `chat.private_chat` / `chat.group_chat` | 私聊 / 群聊发消息（HTTP 与 WS 双重校验） |
+| `chat.group_create` / `chat.group_join` | 建群 / 入群与邀请 |
+| `chat.group_manage` | 群设置、管理员、精华、置顶、踢人、转让、解散 |
+| `chat.friend_request` / `friend.block` | 好友申请 / 拉黑 |
+| `chat.read_receipt` / `chat.edit_message` / `chat.recall_message` | 已读回执 / 编辑 / 撤回 |
+| `presence` | 好友在线状态 |
+| `forum` + `forum_ops.{create,post,comment,moderate}` | 论坛总开关与其子操作 |
+| `sticker` + `sticker_ops.{create,upload}` | 贴图总开关与其子操作 |
+| `announcement` | 公告读写 |
+| `tickets.{report,consult,appeal}` | 三类工单 |
+| `files.{upload,avatar}` | 文件上传 / 头像上传 |
+| `search.{message,user,group}` | 三类搜索 |
+
+
+`feature_spec` 是同一批开关的元数据。
+`key` 为点分路径，`section` 为展示分组，`default` 为默认值，`parent` 表示父开关关闭时本开关一并失效。
+
+
+客户端**不应**硬编码开关清单，遇到不认识但存在于 `features` 的键也应原样透传保存。
 
 `max_request_message_length` 为好友/入群申请留言的最大长度（默认 200）。
 `min_search_length` 为搜索关键词的最小长度（默认 2）。

@@ -15,7 +15,7 @@ import logging
 import math
 from collections import defaultdict, deque
 from mention_utils import resolve_mentioned_uids, should_alert, alert_from_preference
-from config_utils import get_features
+from config_utils import feature_gate, get_features
 import jwt_tool
 import jwt_keys
 from proxy_trust import (
@@ -889,8 +889,12 @@ class InstantConnect():
         with self._clients_lock:
             return [int(uid) for uid in set(uids) if self.connected_clients.get(int(uid))]
 
+    def _feature_enabled(self, *path) -> bool:
+        """与 HTTP 路由的 feature_gate 同语义"""
+        return feature_gate({"features": self.features}, *path)
+
     def _presence_enabled(self) -> bool:
-        return bool(self.features.get("presence", True))
+        return self._feature_enabled("presence")
 
     def _user_shows_presence(self, uid):
         """用户是否允许向好友展示在线状态（默认展示）
@@ -1088,7 +1092,7 @@ class InstantConnect():
         self._emit_read_receipt(reader_uid, peer_uid, room_key, last_mid, last_seq)
 
     def _read_receipt_enabled(self) -> bool:
-        return bool(self.features.get('chat', {}).get('read_receipt', True))
+        return self._feature_enabled("chat", "read_receipt")
 
     def _user_shows_read_status(self, uid) -> bool:
         """用户是否允许向他人展示自己已读"""
@@ -1435,7 +1439,7 @@ class InstantConnect():
             }
         target_kind, target_id = target
         chat_feature = "group_chat" if target_kind == "G" else "private_chat"
-        if not self.features.get("chat", {}).get(chat_feature, True):
+        if not self._feature_enabled("chat", chat_feature):
             return None, {
                 "action": "ack",
                 "client_mid": client_mid,
@@ -1581,6 +1585,15 @@ class InstantConnect():
         if err is not None:
             return err
         content, client_mid, target_kind, target_id, quote = parsed
+        # 关闭文件上传
+        # 直连 WS 发文件
+        if not self._feature_enabled("files", "upload"):
+            return {
+                "action": "ack",
+                "client_mid": client_mid,
+                "status": "failed",
+                "error": "feature_disabled_files_upload",
+            }
         file_hashes = content.get("file_hashes")
         duration = content.get("duration_ms")
         try:
@@ -1980,7 +1993,7 @@ class InstantConnect():
                         continue
                     target_kind, target_id = target
                     chat_feature = 'group_chat' if target_kind == 'G' else 'private_chat'
-                    if not self.features.get('chat', {}).get(chat_feature, True):
+                    if not self._feature_enabled("chat", chat_feature):
                         self._queue_ack(websocket, client_mid, status="failed", error="feature_disabled_" + chat_feature)
                         continue
                     quote = _parse_quote(content)

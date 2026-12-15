@@ -42,7 +42,14 @@ from rate_limiter import RateLimiter, parse_limits
 from mention_utils import resolve_mentioned_uids, should_alert
 import time
 import threading
-from config_utils import get_features, normalize_default_join_targets, feature_gate, merge_features, SETTINGS_SPEC
+from config_utils import (
+    get_features,
+    normalize_default_join_targets,
+    feature_gate,
+    feature_spec,
+    merge_features,
+    SETTINGS_SPEC,
+)
 from config_utils import DEFAULT_MIN_PASSWORD_LENGTH, password_allowed
 from json_store import read_json, update_json
 from datetime import datetime
@@ -888,6 +895,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "max_request_message_length" : cfg.get("max_request_message_length", 200),
             "min_search_length" : cfg.get("min_search_length", 2),
             "features" : get_features(cfg),
+            # 开关元数据
+            "feature_spec" : feature_spec(),
             "min_group_name_length" : cfg.get("min_group_name_length", 1),
             "max_group_name_length" : cfg.get("max_group_name_length", 50),
             "max_sign_length" : cfg.get("max_sign_length", 100),
@@ -3727,7 +3736,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"error": "not_found"}), 404
         return json.dumps(_sticker_item_dict(rows[0]), ensure_ascii=False)
 
-    @api("/sticker/mine", methods=["POST"])
+    @api("/sticker/mine", methods=["POST"], feature=("sticker",))
     def sticker_mine(req):
         uid, password = req.get("uid"), req.get("password")
         if sticker_cursor is None or not verify_user(uid, password):
@@ -3738,7 +3747,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             owned.append({"pack_id": row[0], "order": row[1], "pack": pack})
         return json.dumps(owned, ensure_ascii=False)
 
-    @api("/sticker/created", methods=["POST"])
+    @api("/sticker/created", methods=["POST"], feature=("sticker",))
     def sticker_created(req):
         uid, password = req.get("uid"), req.get("password")
         if sticker_cursor is None or not verify_user(uid, password):
@@ -3746,7 +3755,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         rows, total = sticker_cursor.list_packs(0, 100, creator_uid=uid)
         return json.dumps({"items": [_sticker_pack_dict(row) for row in rows], "total": total}, ensure_ascii=False)
 
-    @api("/sticker/pack/create", methods=["POST"], feature=("sticker",))
+    @api("/sticker/pack/create", methods=["POST"], feature=("sticker_ops", "create"))
     def create_sticker_pack(req):
         uid, password = req.get("uid"), req.get("password")
         name, prefix = req.get("name"), req.get("prefix")
@@ -3759,7 +3768,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": error})
         return json.dumps({"success": True, "pack": _sticker_pack_dict(sticker_cursor.get_pack(pack_id))}, ensure_ascii=False)
 
-    @api("/sticker/item/create", methods=["POST"], feature=("sticker",))
+    @api("/sticker/item/create", methods=["POST"], feature=("sticker_ops", "create"))
     def create_sticker_item(req):
         uid, password = req.get("uid"), req.get("password")
         pack_id, slug, file_hash = req.get("pack_id"), req.get("slug"), req.get("file_hash")
@@ -3791,7 +3800,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             file_cursor.add_reference(file_hash, "sticker", sticker_id, uid)
         return json.dumps({"success": True, "sticker": _sticker_item_dict(item)}, ensure_ascii=False)
 
-    @api("/sticker/pack/update", methods=["POST"], feature=("sticker",))
+    @api("/sticker/pack/update", methods=["POST"], feature=("sticker_ops", "create"))
     def update_sticker_pack(req):
         uid, password, pack_id = req.get("uid"), req.get("password"), req.get("pack_id")
         if sticker_cursor is None or not verify_user(uid, password) or not isinstance(pack_id, str) or not sticker_cursor.can_manage_pack(uid, pack_id, _sticker_exempt(uid)):
@@ -3807,7 +3816,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": "conflict"})
         return json.dumps({"success": True, "pack": _sticker_pack_dict(sticker_cursor.get_pack(pack_id))}, ensure_ascii=False)
 
-    @api("/sticker/pack/delete", methods=["POST"], feature=("sticker",))
+    @api("/sticker/pack/delete", methods=["POST"], feature=("sticker_ops", "create"))
     def delete_sticker_pack(req):
         uid, password, pack_id = req.get("uid"), req.get("password"), req.get("pack_id")
         if sticker_cursor is None or not verify_user(uid, password) or not isinstance(pack_id, str) or not sticker_cursor.can_manage_pack(uid, pack_id, _sticker_exempt(uid)):
@@ -3821,7 +3830,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 pass
         return json.dumps({"success": True})
 
-    @api("/sticker/item/delete", methods=["POST"], feature=("sticker",))
+    @api("/sticker/item/delete", methods=["POST"], feature=("sticker_ops", "create"))
     def delete_sticker_item(req):
         uid, password, pack_id, sticker_id = req.get("uid"), req.get("password"), req.get("pack_id"), req.get("sticker_id")
         if sticker_cursor is None or not verify_user(uid, password) or not all(isinstance(value, str) for value in (pack_id, sticker_id)) or not sticker_cursor.can_manage_pack(uid, pack_id, _sticker_exempt(uid)):
@@ -3836,14 +3845,14 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             pass
         return json.dumps({"success": True})
 
-    @api("/sticker/item/reorder", methods=["POST"], feature=("sticker",))
+    @api("/sticker/item/reorder", methods=["POST"], feature=("sticker_ops", "create"))
     def reorder_sticker_items(req):
         uid, password, pack_id, ids = req.get("uid"), req.get("password"), req.get("pack_id"), req.get("sticker_ids")
         if sticker_cursor is None or not verify_user(uid, password) or not isinstance(pack_id, str) or not isinstance(ids, list) or not all(isinstance(value, str) for value in ids) or not sticker_cursor.can_manage_pack(uid, pack_id, _sticker_exempt(uid)):
             return json.dumps({"success": False, "error": "forbidden"})
         return json.dumps({"success": sticker_cursor.reorder_stickers(pack_id, ids)})
 
-    @api("/sticker/ownership/reorder", methods=["POST"], feature=("sticker",))
+    @api("/sticker/ownership/reorder", methods=["POST"], feature=("sticker_ops", "create"))
     def reorder_sticker_ownership(req):
         uid, password, ids = req.get("uid"), req.get("password"), req.get("pack_ids")
         if (sticker_cursor is None or not verify_user(uid, password)
@@ -3852,7 +3861,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": "invalid_request"})
         return json.dumps({"success": sticker_cursor.reorder_owned(uid, ids)})
 
-    @api("/sticker/ownership", methods=["POST"], feature=("sticker",))
+    @api("/sticker/ownership", methods=["POST"], feature=("sticker_ops", "create"))
     def sticker_ownership(req):
         uid, password, pack_id = req.get("uid"), req.get("password"), req.get("pack_id")
         if sticker_cursor is None or not verify_user(uid, password) or not isinstance(pack_id, str):
@@ -3860,7 +3869,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         owned = bool(req.get("owned", True))
         return json.dumps({"success": sticker_cursor.set_owned(uid, pack_id, owned)})
 
-    @api("/forum/create_forum", methods=["POST"], feature=("forum",))
+    @api("/forum/create_forum", methods=["POST"], feature=("forum_ops", "create"))
     def create_forum(req):
         uid = req["uid"]
         password = req["password"]
@@ -3910,7 +3919,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                      meta={"qid": qid, "forum_name": forum_name})
         return bool_res()[True]
         
-    @api("/forum/get_approving_forum_list", methods=['POST'])
+    @api("/forum/get_approving_forum_list", methods=['POST'], feature=("forum_ops", "moderate"))
     def get_approving_forum_list(req):
         uid = req["uid"]
         password = req["password"]
@@ -3925,7 +3934,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         with locks['queue']:
             return json.dumps(read_json("res/{}/forum/queue.json".format(port_api)), ensure_ascii=False)
     
-    @api("/forum/approve_forum", methods=["POST"], feature=("forum",))
+    @api("/forum/approve_forum", methods=["POST"], feature=("forum_ops", "moderate"))
     def approve_forum(req):
         uid = req["uid"]
         password = req["password"]
@@ -3983,7 +3992,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         notify_user(fchosen["creater"], "forum.approved", "论坛已通过审核", "你{}的论坛 {} 已通过审核。".format(action_text, fchosen["forumname"]), sender=uid, meta={"fid" : fid, "forum_name" : fchosen["forumname"]})
         return bool_res()[True]
 
-    @api("/forum/reject_forum", methods=["POST"], feature=("forum",))
+    @api("/forum/reject_forum", methods=["POST"], feature=("forum_ops", "moderate"))
     def reject_forum(req):
         uid = req["uid"]
         password = req["password"]
@@ -4038,7 +4047,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "total": total,
         }, ensure_ascii=False)
     
-    @api("/forum/send_post", methods=["POST"], feature=("forum",))
+    @api("/forum/send_post", methods=["POST"], feature=("forum_ops", "post"))
     def send_post(req):
         uid = req["uid"]
         password = req["password"]
@@ -4150,7 +4159,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return {}
         return json.dumps(serialize_post_rows(rows)[0], ensure_ascii=False)
     
-    @api("/forum/remove_forum", methods=["POST"], feature=("forum",))
+    @api("/forum/remove_forum", methods=["POST"], feature=("forum_ops", "moderate"))
     def remove_forum(req):
         uid = req["uid"]
         password = req["password"]
@@ -4177,7 +4186,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             file_cursor.remove_reference(hashes, source_type, source_id)
         return bool_res()[True]
     
-    @api("/forum/edit_forum", methods=["POST"], feature=("forum",))
+    @api("/forum/edit_forum", methods=["POST"], feature=("forum_ops", "moderate"))
     def forum_edit_forum(req):
         """修改论坛信息，论坛创建者或管理员"""
         uid = req["uid"]
@@ -4222,7 +4231,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                      meta={"qid": qid, "fid": fid, "forum_name": forum_name})
         return bool_res()[True]
 
-    @api("/forum/remove_post", methods=['POST'], feature=("forum",))
+    @api("/forum/remove_post", methods=['POST'], feature=("forum_ops", "moderate"))
     def remove_post(req):
         uid = req["uid"]
         password = req["password"]
@@ -4256,7 +4265,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         return bool_res()[True]
 
-    @api("/forum/pin_post", methods=["POST"], feature=("forum",))
+    @api("/forum/pin_post", methods=["POST"], feature=("forum_ops", "moderate"))
     def pin_post(req):
         uid = req["uid"]
         password = req["password"]
@@ -4287,7 +4296,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 )
         return bool_res()[pinned]
 
-    @api("/forum/unpin_post", methods=["POST"], feature=("forum",))
+    @api("/forum/unpin_post", methods=["POST"], feature=("forum_ops", "moderate"))
     def unpin_post(req):
         uid = req["uid"]
         password = req["password"]
@@ -4306,7 +4315,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[forum_cursor.unpin_post(fid)]
 
-    @api("/forum/members", methods=["POST"])
+    @api("/forum/members", methods=["POST"], feature=("forum",))
     def forum_member_list(req):
         uid = req["uid"]
         password = req["password"]
@@ -4322,7 +4331,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         rows = forum_cursor.list_members(fid)
         return json.dumps([list(row) for row in rows])
 
-    @api("/forum/add_member", methods=["POST"], feature=("forum",))
+    @api("/forum/add_member", methods=["POST"], feature=("forum_ops", "moderate"))
     def forum_add_member(req):
         uid = req["uid"]
         password = req["password"]
@@ -4355,7 +4364,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[forum_cursor.change_member_role(fid, target_uid, role)]
         return bool_res()[forum_cursor.add_member(fid, target_uid, role)]
 
-    @api("/forum/remove_member", methods=["POST"], feature=("forum",))
+    @api("/forum/remove_member", methods=["POST"], feature=("forum_ops", "moderate"))
     def forum_remove_member(req):
         uid = req["uid"]
         password = req["password"]
@@ -4373,7 +4382,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[forum_cursor.remove_member(fid, target_uid)]
 
-    @api("/forum/change_member_role", methods=["POST"], feature=("forum",))
+    @api("/forum/change_member_role", methods=["POST"], feature=("forum_ops", "moderate"))
     def forum_change_member_role(req):
         uid = req["uid"]
         password = req["password"]
@@ -4435,7 +4444,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]  # owner cannot leave, must delete forum
         return bool_res()[forum_cursor.remove_member(fid, uid)]
 
-    @api("/forum/my_memberships", methods=["POST"])
+    @api("/forum/my_memberships", methods=["POST"], feature=("forum",))
     def forum_my_memberships(req):
         uid = req["uid"]
         password = req["password"]
@@ -4446,7 +4455,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         )
         return json.dumps([list(row) for row in rows])
 
-    @api("/forum/comment", methods=["POST"], feature=("forum",))
+    @api("/forum/comment", methods=["POST"], feature=("forum_ops", "comment"))
     def comment(req):
         uid = req["uid"]
         if not isinstance(uid, int):
@@ -4523,7 +4532,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         # 保持旧响应结构：{time_stamp: [uid, content]}
         return {str(row[0]): [row[1], row[2]] for row in rows}
     
-    @api("/forum/remove_comment", methods=['POST'], feature=("forum",))
+    @api("/forum/remove_comment", methods=['POST'], feature=("forum_ops", "moderate"))
     def remove_comment(req):
         uid = req["uid"]
         if not isinstance(uid, int):
@@ -5184,7 +5193,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     def get_logo():
         return send_file(avatar.get_default_avatar(port_api, "logo"))
     
-    @api("/avatar/upload_forum_avatar", methods=['POST'])
+    @api("/avatar/upload_forum_avatar", methods=['POST'], feature=("files", "avatar"))
     def upload_forum_avatar(req):
         uid = req["uid"]
         password = req["password"]
@@ -5210,7 +5219,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[True]
         return bool_res()[False]
         
-    @api("/avatar/upload_user_avatar", methods=['POST'])
+    @api("/avatar/upload_user_avatar", methods=['POST'], feature=("files", "avatar"))
     def upload_user_avatar(req):
         uid = req["uid"]
         password = req["password"]
@@ -5225,7 +5234,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[True]
     
-    @api('/avatar/upload_group_avatar', methods=['POST'])
+    @api('/avatar/upload_group_avatar', methods=['POST'], feature=("files", "avatar"))
     def upload_group_avatar(req):
         uid = req["uid"]
         password = req["password"]
@@ -5243,7 +5252,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[True]
 
-    @api('/avatar/upload_default_avatar', methods=['POST'])
+    @api('/avatar/upload_default_avatar', methods=['POST'], feature=("files", "avatar"))
     def upload_default_avatar(req):
         uid = req["uid"]
         password = req["password"]
@@ -5257,7 +5266,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[avatar.upload_default_avatar(port_api, pic_b64, asset_type)]
     
-    @api('/avatar/upload_logo', methods=['POST'])
+    @api('/avatar/upload_logo', methods=['POST'], feature=("files", "avatar"))
     def upload_logo(req):
         uid = req["uid"]
         password = req["password"]
@@ -5274,7 +5283,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[avatar.upload_default_avatar(port_api, pic_b64, "logo")]
         
-    @api('/file/upload_file', methods=['POST'])
+    @api('/file/upload_file', methods=['POST'], feature=("files", "upload"))
     def upload_file(req):
         uid = req["uid"]
         password = req["password"]
@@ -5329,7 +5338,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         }, ensure_ascii=False)
 
     # Experimental: streaming chunked upload (rebased + hardened from Leitarkkk #5).
-    @api('/file/chunked_upload', methods=['POST'])
+    @api('/file/chunked_upload', methods=['POST'], feature=("files", "upload"))
     def chunked_upload(req):
         """
         Stream large files in chunks.
@@ -5406,7 +5415,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": "Server error"}, ensure_ascii=False)
 
     # 高级的秒传
-    @api('/file/instant_upload', methods=['POST'])
+    @api('/file/instant_upload', methods=['POST'], feature=("files", "upload"))
     def instant_upload(req):
         try:
             uid = req["uid"]
@@ -5547,7 +5556,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[file.delete_user_file(port_api, uid, hashes, file_cursor)]
 
-    @api('/file/adopt_file', methods=['POST'])
+    @api('/file/adopt_file', methods=['POST'], feature=("files", "upload"))
     def adopt_file(req):
         """转存"""
         uid = req["uid"]
@@ -5714,7 +5723,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             download_name, False, "image/webp",
         )
 
-    @api('/sticker/upload', methods=['POST'])
+    @api('/sticker/upload', methods=['POST'], feature=("sticker_ops", "upload"))
     def upload_sticker(req):
         """
         上传贴图文件（独立于 file 体系）。
@@ -5848,10 +5857,14 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     
     @app.route("/announcement/query_all")
     def query_all():
+        if not feature_gate(read_config(), "announcement"):
+            return {}
         return announcements.query_all(port_api, locks['announcement'])
     
     @app.route("/announcement/query_single/<time_stamp>")
     def query_single(time_stamp : str):
+        if not feature_gate(read_config(), "announcement"):
+            return {}
         return announcements.query_single(port_api, time_stamp, locks['announcement'])
  
 
@@ -5913,7 +5926,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         """[deprecated] 明文群名搜索：保留旧结构以兼容老客户端，成员/管理员已清空。"""
         return json.dumps(group_cursor.groupname_search(groupname), ensure_ascii=False)
 
-    @api("/user/search", methods=['POST'])
+    @api("/user/search", methods=['POST'], feature=("search", "user"))
     def user_search(req):
         """按用户名搜索用户"""
         uid = req["uid"]
@@ -5957,7 +5970,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         results = user_cursor.search_users(keyword, limit=limit, exclude_uid=uid)
         return json.dumps(results, ensure_ascii=False)
 
-    @api("/group/search", methods=['POST'])
+    @api("/group/search", methods=['POST'], feature=("search", "group"))
     def group_search(req):
         """按群名搜索群组（分页）
         纯数字或 `G<gid>` 关键词按 GID 精确查找
@@ -6063,7 +6076,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             result["enter_hint"] = settings.get("enter_hint", "")
         return json.dumps(result, ensure_ascii=False)
 
-    @api("/group/add_admin", methods=['POST'])
+    @api("/group/add_admin", methods=['POST'], feature=("chat", "group_manage"))
     def add_admin(req):
         uid = req["uid"]
         password = req["password"]
@@ -6103,7 +6116,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     #         return bool_res()[False]
     #     return bool_res()[group_cursor.add_member(gid, added)]
 
-    @api("/group/add_essence", methods=['POST'])
+    @api("/group/add_essence", methods=['POST'], feature=("chat", "group_manage"))
     def add_essence(req):
         uid = req["uid"]
         password = req["password"]
@@ -6136,7 +6149,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
         return bool_res()[succeed]
 
-    @api("/group/remove_essence", methods=['POST'])
+    @api("/group/remove_essence", methods=['POST'], feature=("chat", "group_manage"))
     def remove_essence(req):
         uid = req["uid"]
         password = req["password"]
@@ -6184,7 +6197,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             mids = [m for m in mids if m not in stale]
         return json.dumps({"essence" : mids, "essence_enabled": group_cursor.get_essence_enabled(gid)})
 
-    @api("/group/remove_member", methods=['POST'])
+    @api("/group/remove_member", methods=['POST'], feature=("chat", "group_manage"))
     def remove_member(req):
         uid = req["uid"]
         password = req["password"]
@@ -6242,7 +6255,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         return bool_res()[succeeded]
 
-    @api("/group/remove_admin", methods=['POST'])
+    @api("/group/remove_admin", methods=['POST'], feature=("chat", "group_manage"))
     def remove_admin(req):
         uid = req["uid"]
         password = req["password"]
@@ -6268,7 +6281,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         return bool_res()[succeeded]
 
-    @api("/group/delete_group", methods=['POST'])
+    @api("/group/delete_group", methods=['POST'], feature=("chat", "group_manage"))
     def delete_group(req):
         uid = req["uid"]
         password = req["password"]
@@ -6300,7 +6313,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "群 {} 已被 {} 解散。".format(group_name, format_user_display(uid)), sender=uid, meta={"gid" : gid})
         return bool_res()[True]
 
-    @api("/group/transfer_owner", methods=['POST'])
+    @api("/group/transfer_owner", methods=['POST'], feature=("chat", "group_manage"))
     def transfer_owner(req):
         uid = req["uid"]
         password = req["password"]
@@ -6341,7 +6354,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"success": False, "error": "not_group_member"})
         return json.dumps(group_cursor.get_group_settings(gid), ensure_ascii=False)
 
-    @api("/group/update_settings", methods=['POST'])
+    @api("/group/update_settings", methods=['POST'], feature=("chat", "group_manage"))
     def update_group_settings(req):
         uid = req["uid"]
         password = req["password"]
@@ -6376,7 +6389,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         return bool_res()[group_cursor.update_settings(gid, **updates)]
 
-    @api("/group/pin_message", methods=['POST'])
+    @api("/group/pin_message", methods=['POST'], feature=("chat", "group_manage"))
     def pin_message(req):
         uid = req["uid"]
         password = req["password"]
@@ -6406,7 +6419,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 sender=uid, meta={"gid": gid, "mid": mid, "pin_id": pin_id}, ephemeral=True)
         return bool_res()[bool(pin_id)]
 
-    @api("/group/unpin_message", methods=['POST'])
+    @api("/group/unpin_message", methods=['POST'], feature=("chat", "group_manage"))
     def unpin_message(req):
         uid = req["uid"]
         password = req["password"]
@@ -6494,7 +6507,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 })
         return json.dumps({"members": members, "settings": settings}, ensure_ascii=False)
 
-    @api("/group/join", methods=['POST'], feature=("chat", "group_chat"))
+    @api("/group/join", methods=['POST'], feature=("chat", "group_join"))
     def join_group(req):
         uid = req["uid"]
         password = req["password"]
@@ -6540,7 +6553,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"rid": rid, "pending": True})
         return json.dumps({"success": False, "error": "forbidden"})
 
-    @api("/group/invite", methods=['POST'], feature=("chat", "group_chat"))
+    @api("/group/invite", methods=['POST'], feature=("chat", "group_join"))
     def invite_to_group(req):
         uid = req["uid"]
         password = req["password"]
@@ -6598,7 +6611,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return json.dumps({"pending": False})
         return json.dumps({"success": False, "error": "unavailable"})
 
-    @api("/group/join_requests", methods=['POST'])
+    @api("/group/join_requests", methods=['POST'], feature=("chat", "group_join"))
     def join_requests(req):
         uid = req["uid"]
         password = req["password"]
@@ -6629,7 +6642,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                         req_item["inviter_name"] = name_map.get(req_item["inviter_uid"], "")
         return json.dumps(requests, ensure_ascii=False)
 
-    @api("/group/handle_join_request", methods=['POST'])
+    @api("/group/handle_join_request", methods=['POST'], feature=("chat", "group_join"))
     def handle_join_request(req):
         uid = req["uid"]
         password = req["password"]
@@ -7299,7 +7312,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 pass
         return bool_res()[updated]
 
-    @api("/message/recall", methods=['POST'])
+    @api("/message/recall", methods=['POST'], feature=("chat", "recall_message"))
     def recall_message(req):
         try:
             uid = int(req["uid"])
@@ -7429,7 +7442,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         return json.dumps({"success": True, "message": updated},
                           ensure_ascii=False)
 
-    @api("/message/recalled_original", methods=['POST'])
+    @api("/message/recalled_original", methods=['POST'], feature=("chat", "recall_message"))
     def recalled_message_original(req):
         try:
             uid = int(req["uid"])
@@ -7504,7 +7517,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         records = messages_cursor.serialize_rows(rows)
         return enrich_message_files(records)
 
-    @api("/message/search", methods=['POST'])
+    @api("/message/search", methods=['POST'], feature=("search", "message"))
     def message_search(req):
         """
         在单个会话内按关键词搜索历史消息
@@ -7839,7 +7852,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 item["sign"] = sign
         return json.dumps(requests, ensure_ascii=False)
 
-    @api("/friend/block", methods=['POST'])
+    @api("/friend/block", methods=['POST'], feature=("friend", "block"))
     def block_friend(req):
         """拉黑用户"""
         uid = req["uid"]
@@ -7859,7 +7872,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             print("[WARN] block 清理申请通知失败: {}".format(e))
         return bool_res()[True]
 
-    @api("/friend/unblock", methods=['POST'])
+    @api("/friend/unblock", methods=['POST'], feature=("friend", "block"))
     def unblock_friend(req):
         """解除拉黑"""
         uid = req["uid"]
@@ -7909,7 +7922,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "blocked_by_peer": blocked_by_peer,
         }, ensure_ascii=False)
 
-    @api("/friend/blocked", methods=['POST'])
+    @api("/friend/blocked", methods=['POST'], feature=("friend", "block"))
     def blocked_list(req):
         """我拉黑的人"""
         try:

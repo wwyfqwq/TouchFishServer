@@ -8,6 +8,32 @@ class FileDb(Db):
         super().__init__(path, port_api, -1, dialect=dialect)
         self.port_api = port_api
 
+    _UPLOADERS_BACKFILL_MIGRATION = "file_uploaders_backfill_v1"
+    _SIZES_BACKFILL_MIGRATION = "file_backfill_sizes_v1"
+
+    def _migration_applied(self, name: str) -> bool:
+        """迁移标记"""
+        self.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "name TEXT PRIMARY KEY, applied_at REAL NOT NULL)")
+        return bool(self.query(
+            "SELECT 1 FROM schema_migrations WHERE name = ?", (name,)))
+
+    def _mark_migration(self, name: str):
+        self.execute(
+            "INSERT OR IGNORE INTO schema_migrations (name, applied_at) "
+            "VALUES (?, ?)", (name, time.time()))
+
+    def _backfill_file_uploaders_once(self):
+        marker = self._UPLOADERS_BACKFILL_MIGRATION
+        if self._migration_applied(marker):
+            return
+        self.execute(
+            """INSERT OR IGNORE INTO file_uploaders(hash, uid, created_at)
+               SELECT hash, uid, COALESCE(upload_time, ?) FROM user_file
+               WHERE active = TRUE""", (time.time(),))
+        self._mark_migration(marker)
+
     def create_file_db(self):
         columns = [row[1] for row in self.query("PRAGMA table_info(file)")]
         if columns and columns != ["hash"]:
@@ -112,8 +138,7 @@ class FileDb(Db):
                 updated_at REAL NOT NULL
             )
         """)
-        self.execute("""INSERT OR IGNORE INTO file_uploaders(hash, uid, created_at)
-                        SELECT hash, uid, COALESCE(upload_time, ?) FROM user_file WHERE active = TRUE""", (time.time(),))
+        self._backfill_file_uploaders_once()
         self.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunk_tasks_uid "
             "ON chunk_upload_tasks(uid, status)")
@@ -793,18 +818,22 @@ class FileDb(Db):
                     pass
         return total
 
-    def backfill_missing_sizes(self):
+    def backfill_missing_sizes(self, force: bool = False):
         """
-        回填 user_file size 
-        返回回填的记录数。
+        回填 user_file size（一次性）
         """
         import oss_store
+        marker = self._SIZES_BACKFILL_MIGRATION
+        if not force and self._migration_applied(marker):
+            return 0
         rows = self.query(
             "SELECT hash FROM user_file WHERE active = TRUE AND (size IS NULL OR size = 0)"
         )
         if not rows:
+            self._mark_migration(marker)
             return 0
         backfilled = 0
+        unresolved = 0
         for (hashes,) in rows:
             size = 0
             # 尝试 OSS2（仅启用 OSS2 时有效）
@@ -824,6 +853,14 @@ class FileDb(Db):
                     (size, hashes),
                 )
                 backfilled += 1
+            else:
+                unresolved += 1
+        self._mark_migration(marker)
+        if unresolved:
+            print(
+                "[WARN] DATABASE 文件大小回填：仍有 {} 条无法解析（已标记完成，不再重试）"
+                .format(unresolved)
+            )
         return backfilled
 
     def has_active_user_file(self, uid : int, hashes : str):
@@ -900,13 +937,13 @@ class FileDb(Db):
 
     def reconcile_references(self, references=(), stale_message_reference_cutoff=None):
         """确认引用"""
+        # 旧库 user_file file_uploaders 回填只一次
+        self._backfill_file_uploaders_once()
         with self.lock:
             def operation():
                 now = time.time()
                 self.cursor.execute("SELECT hash FROM file")
                 hashes = {row[0] for row in self.cursor.fetchall()}
-                self.cursor.execute("""INSERT OR IGNORE INTO file_uploaders(hash, uid, created_at)
-                    SELECT hash, uid, COALESCE(upload_time, ?) FROM user_file WHERE active = TRUE""", (now,))
                 live_messages = set()
                 for hashes_value, source_type, source_id, referrer_uid in references:
                     if hashes_value not in hashes:
