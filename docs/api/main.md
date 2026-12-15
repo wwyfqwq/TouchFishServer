@@ -235,3 +235,9 @@ os.urandom(32)
 如果在 `test2.py` 的输出看到了发出的请求体，并且看到了解密后的返回体，证明加密 API 通信成功。
 
 开发者可以通过阅读 `test2.py` 的代码来理解 secret API 请求的原理。若需要测试 TCP WebSocket，可参考 `test3.py`。
+
+## 限流
+
+服务器对每个用户的请求进行限流，超出配置的请求数时返回 HTTP 429。
+
+旧版本限流使用 HTTP 429 并直接返回文本 `Too Many Requests`，新版本限流返回 HTTP 429，并在加密返回内包含 `{"success": false, "error": "rate_limited"}`，使用 `Retry-After` 响应头指示等待时间。

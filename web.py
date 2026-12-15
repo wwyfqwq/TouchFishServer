@@ -37,7 +37,7 @@ import file
 import announcements
 import jwt_tool
 import jwt_keys
-from crypto import generate_rsa_keys, return_app_route
+from crypto import generate_rsa_keys, return_app_route, aes_encrypt, deal_req_data
 from rate_limiter import RateLimiter, parse_limits
 from mention_utils import resolve_mentioned_uids, should_alert
 import time
@@ -1598,6 +1598,44 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     warn_platform_security()
     warn_external_login_entry()
 
+    def _rate_limited_response():
+        """429 加密信封协议"""
+        headers = {"Retry-After": "60"}
+        payload = json.dumps(
+            {"success": False, "error": "rate_limited"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if _is_http_plaintext_allowed(flask_request):
+            return Response(
+                payload,
+                status=429,
+                mimetype="application/json",
+                headers=headers,
+            )
+        try:
+            req_data = flask_request.get_json(silent=True)
+            aes_key, _, _ = deal_req_data(req_data, pri)
+            iv, ciphertext = aes_encrypt(payload.encode("utf-8"), aes_key)
+            body = json.dumps({
+                "iv": base64.b64encode(iv).decode("utf-8"),
+                "content": base64.b64encode(ciphertext).decode("utf-8"),
+            })
+            return Response(
+                body,
+                status=429,
+                mimetype="application/json",
+                headers=headers,
+            )
+        except Exception:
+            # 非 API 请求或信封损坏时保持旧版纯文本 429。
+            return Response(
+                "Too Many Requests",
+                status=429,
+                mimetype="text/plain",
+                headers=headers,
+            )
+
     @app.before_request
     def enforce_request_limits():
         cfg = read_config()
@@ -1616,7 +1654,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         route = flask_request.url_rule
         limiter.configure(cfg.get("rate_limits"))
         if not limiter.is_allowed(ip, endpoint, route.rule if route else None):
-            return "Too Many Requests", 429
+            return _rate_limited_response()
 
     @app.route("/get_rsa_pub")
     def get_rsa_key():

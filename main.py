@@ -228,6 +228,8 @@ def _initialize_new_instance(databases):
         "default_join_targets" : [],
         "rate_limits" : {
             "default" : {"requests": 60, "range": 60},
+            # 多房间客户端太 TM 容易 429 了
+            "/message/sync" : {"requests": 600, "range": 60},
             # 外部认证平台是服务端到服务端调用，且被 IP 白名单限制，
             # 因此给更宽松的独立配额；要收紧就改这里的数字。
             "/auth/platform/bind" : {"requests": 300, "range": 60},
@@ -453,6 +455,27 @@ def _resolve_bind_host(config, config_path, override=None):
     return host
 
 
+def _ensure_message_sync_rate_limit(config, config_path):
+    """温馨加入 sync API 独立限流"""
+    limits = config.get("rate_limits")
+    if not isinstance(limits, dict) or not limits or "/message/sync" in limits:
+        return
+    rule = {"requests": 600, "range": 60}
+    try:
+        update_json(config_path, lambda cfg: _set_message_sync_limit(cfg, rule))
+        limits["/message/sync"] = rule
+        prt("已修改服务器配置补充 /message/sync 默认限流配额更新（更新为 600/min）！", "yellow")
+    except Exception as exc:  # noqa: BLE001 - 迁移失败不应阻止启动
+        prt("[WARN] /message/sync 限流配额写入失败: {}".format(exc), "yellow")
+
+
+def _set_message_sync_limit(cfg, rule):
+    current = cfg.get("rate_limits")
+    if isinstance(current, dict) and current:
+        current.setdefault("/message/sync", rule)
+    return cfg
+
+
 def flask_thread():
     if USE_DEV_SERVER:
         FLASK_APP.run(host=BIND_HOST, port=PORT_API, debug=ENABLE_DEBUG, use_reloader=False, threaded=True)
@@ -556,6 +579,7 @@ def main(args=None):
     server_cfg = read_json(config_path)
     if not isinstance(server_cfg, dict):
         raise ValueError(f"{config_path} 必须包含服务器配置对象。")
+    _ensure_message_sync_rate_limit(server_cfg, config_path)
     BIND_HOST = _resolve_bind_host(
         server_cfg, config_path, getattr(args, "bind_host", None)
     )
