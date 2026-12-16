@@ -4975,6 +4975,27 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             ensure_ascii=False,
         )
 
+    @api("/ticket/staff", methods=["POST"])
+    def ticket_staff(req):
+        """可被指派为负责人的管理员列表（仅管理员）"""
+        uid = req["uid"]
+        password = req["password"]
+        if not verify_user(uid, password):
+            return bool_res()[False]
+        if tickets_cursor is None or not _is_manager(uid):
+            return bool_res()[False]
+        rows = user_cursor.query(
+            "SELECT uid, username FROM users "
+            "WHERE stat IN ('admin', 'root') ORDER BY uid ASC"
+        )
+        return json.dumps({
+            "success": True,
+            "staff": [
+                {"uid": int(row[0]), "username": row[1] or ""}
+                for row in rows
+            ],
+        }, ensure_ascii=False)
+
     @api("/ticket/handle", methods=["POST"])
     def ticket_handle(req):
         uid = req["uid"]
@@ -5012,6 +5033,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if not _is_manager(assignee_uid):
                 return {"success": False, "error": "invalid_assignee"}
 
+        before_row = tickets_cursor.get(ticket_id)
+        previous_assignee = before_row[13] if before_row else None
         ok, reason = tickets_cursor.handle(
             ticket_id, uid, status, reply,
             priority=priority, assignee_uid=assignee_uid,
@@ -5029,6 +5052,19 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 ticket_id, uid, reply, True, attachments=attachment_hashes)
 
         row = tickets_cursor.get(ticket_id)
+        # 指派他人
+        if (assignee_uid is not None and assignee_uid != uid
+                and assignee_uid != previous_assignee and row is not None):
+            operator_name = _user_names([uid]).get(uid) or str(uid)
+            notify_user(
+                assignee_uid,
+                "ticket.assigned",
+                "有新工单指派给你",
+                "{} 将工单《{}》指派给你处理。".format(
+                    operator_name, row[5]),
+                sender=uid,
+                meta={"ticket_id": ticket_id},
+            )
         if row is not None and row[1] != uid:
             status_text = {
                 "processing": "正在处理",

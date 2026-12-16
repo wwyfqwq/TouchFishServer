@@ -255,11 +255,9 @@ CREATE TABLE IF NOT EXISTS ticket_messages (
                 (now, int(sender_uid), int(ticket_id)),
             )
         else:
-            extra = ""
-            if row[7] in ("resolved", "rejected"):
-                extra = ", status = 'open'"
+            # 用户补充说明不再自动把已结单的工单重新打开
             self.execute(
-                "UPDATE tickets SET updated_at = ?{} WHERE id = ?".format(extra),
+                "UPDATE tickets SET updated_at = ? WHERE id = ?",
                 (now, int(ticket_id)),
             )
         return True
