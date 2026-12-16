@@ -4711,6 +4711,46 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         row = get_user_row(uid)
         return bool(row) and row[4] in ("admin", "root")
 
+    def _notify_ticket_mentions(content, sender_uid, ticket_row,
+                                in_reply=False):
+        """
+        工单正文/回复中的 @提及通知
+        """
+        if not isinstance(content, str) or "@" not in content:
+            return
+        mentioned = resolve_mentioned_uids(
+            content, user_cursor, exclude_uid=sender_uid
+        )
+        if not mentioned:
+            return
+        allowed = set()
+        try:
+            creator_uid = int(ticket_row[1])
+        except (IndexError, TypeError, ValueError):
+            creator_uid = None
+        if creator_uid is not None and creator_uid != sender_uid:
+            allowed.add(creator_uid)
+        staff_rows = user_cursor.query(
+            "SELECT uid FROM users WHERE stat IN ('admin', 'root')"
+        )
+        allowed.update(int(r[0]) for r in staff_rows)
+        allowed.discard(int(sender_uid))
+        targets = [u for u in mentioned if u in allowed]
+        if not targets:
+            return
+        sender_row = get_user_row(sender_uid)
+        sender_name = sender_row[1] if sender_row else str(sender_uid)
+        title = ticket_row[5] or ""
+        where = "的回复中" if in_reply else ""
+        for target_uid in targets:
+            notify_user(
+                target_uid, "ticket.mentioned", "你在工单中被提及",
+                "{} 在工单《{}》{}提到了你。".format(
+                    sender_name, title, where),
+                sender=sender_uid,
+                meta={"ticket_id": int(ticket_row[0])},
+            )
+
     @api("/ticket/create", methods=["POST"])
     def ticket_create(req):
         uid = req["uid"]
@@ -4796,6 +4836,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                          TICKET_TYPE_LABELS.get(ticket_type, ticket_type), title),
                      sender=uid, meta={"ticket_id": ticket_id,
                                        "ticket_type": ticket_type})
+        created_row = tickets_cursor.get(ticket_id)
+        if created_row is not None:
+            _notify_ticket_mentions(
+                "{} {}".format(title, content), uid, created_row)
         return {"success": True, "ticket_id": ticket_id}
 
     @api("/ticket/list", methods=["POST"])
@@ -4903,6 +4947,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                          "ticket.pending", "工单有更新",
                          "工单《{}》有新消息，请及时查看。".format(row[5]),
                          sender=uid, meta={"ticket_id": ticket_id})
+        _notify_ticket_mentions(content, uid, row, in_reply=True)
         return json.dumps({"success": True}, ensure_ascii=False)
 
     @api("/ticket/my_count", methods=["POST"])
@@ -5065,6 +5110,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 sender=uid,
                 meta={"ticket_id": ticket_id},
             )
+        if reply and row is not None:
+            _notify_ticket_mentions(reply, uid, row, in_reply=True)
         if row is not None and row[1] != uid:
             status_text = {
                 "processing": "正在处理",
