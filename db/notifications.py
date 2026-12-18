@@ -10,12 +10,14 @@ _TRANSIENT_EVENTS = {
     "group.essence.remove",
     "messages.pinned",
     "messages.unpinned",
+    "group.join.resolved",
 }
 # 清理时先用缩小候选
 _TRANSIENT_LIKE_PATTERNS = (
     "%group.essence.%",
     "%messages.pinned%",
     "%messages.unpinned%",
+    "%group.join.resolved%",
 )
 
 class NotificationsDb(Db):
@@ -471,6 +473,40 @@ CREATE TABLE IF NOT EXISTS notification_meta (
             s = info.get("sender")
             if s == sender or s == str(sender) or s == "U{}".format(sender):
                 target_ids.append(nid)
+        if target_ids:
+            placeholders = ",".join("?" * len(target_ids))
+            self.execute(
+                "DELETE FROM notifications WHERE id IN ({})".format(placeholders),
+                tuple(target_ids),
+            )
+        return len(target_ids)
+
+    def delete_join_request_notifications(self, rid: int) -> int:
+        """
+        删除 meta.rid 对应 group.join.request 通知
+        """
+        try:
+            target_rid = int(rid)
+        except (TypeError, ValueError):
+            return 0
+        rows = self.query(
+            "SELECT id, info FROM notifications WHERE kind IS NULL OR kind = 0"
+        )
+        target_ids = []
+        for nid, raw_info in rows:
+            info = self._deserialize_event(raw_info)
+            if info.get("event") != "group.join.request":
+                continue
+            meta = info.get("meta")
+            if not isinstance(meta, dict):
+                continue
+            raw_rid = meta.get("rid")
+            try:
+                if int(raw_rid) != target_rid:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            target_ids.append(nid)
         if target_ids:
             placeholders = ",".join("?" * len(target_ids))
             self.execute(

@@ -6316,7 +6316,44 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if stale:
             group_cursor.remove_essence_many(gid, stale)
             mids = [m for m in mids if m not in stale]
-        return json.dumps({"essence" : mids, "essence_enabled": group_cursor.get_essence_enabled(gid)})
+        messages = []
+        if mids:
+            records_map = messages_cursor.get_messages_by_mids(mids)
+            try:
+                gid_int = int(gid)
+            except (TypeError, ValueError):
+                gid_int = gid
+            selected = []
+            for mid in mids:
+                try:
+                    record = records_map.get(int(mid))
+                except (TypeError, ValueError):
+                    continue
+                if record is not None and record.get("group_id") == gid_int:
+                    selected.append(record)
+            if selected:
+                selected = enrich_message_files(selected)
+                sender_uids = sorted({
+                    record.get("sender_uid") for record in selected
+                    if record.get("sender_uid") is not None
+                })
+                if sender_uids:
+                    placeholders = ",".join("?" * len(sender_uids))
+                    name_rows = user_cursor.query(
+                        "SELECT uid, username FROM users WHERE uid IN ({})".format(
+                            placeholders),
+                        tuple(sender_uids),
+                    )
+                    name_map = {row[0]: row[1] for row in name_rows}
+                    for record in selected:
+                        record["sender_name"] = name_map.get(
+                            record.get("sender_uid"))
+                messages = selected
+        return json.dumps({
+            "essence": mids,
+            "essence_enabled": group_cursor.get_essence_enabled(gid),
+            "messages": messages,
+        }, ensure_ascii=False)
 
     @api("/group/remove_member", methods=['POST'], feature=("chat", "group_manage"))
     def remove_member(req):
@@ -6765,37 +6802,88 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     @api("/group/handle_join_request", methods=['POST'], feature=("chat", "group_join"))
     def handle_join_request(req):
-        uid = req["uid"]
-        password = req["password"]
-        rid = req["rid"]
-        approved = parse_bool_flag(req.get("approved", False))
+        try:
+            uid = req["uid"]
+            password = req["password"]
+            rid = int(req["rid"])
+            approved = parse_bool_flag(req.get("approved", False))
+        except (KeyError, TypeError, ValueError):
+            return json.dumps({"success": False, "error": "invalid_request"})
         if not verify_user(uid, password):
-            return bool_res()[False]
+            return json.dumps({"success": False, "error": "auth_failed"})
         user_row = get_user_row(uid)
         if user_row is None:
-            return bool_res()[False]
+            return json.dumps({"success": False, "error": "invalid_request"})
         user_stat = user_row[4]
         if user_stat in _BLOCKED_STATS:
-            return bool_res()[False]
+            return json.dumps({"success": False, "error": "banned"})
+
+        def clear_pending_notifications():
+            try:
+                notification_cursor.delete_join_request_notifications(rid)
+            except Exception as e:
+                print("[WARN] 清理入群申请通知失败(rid={}): {}".format(rid, e))
+
         req_info = group_cursor.query(
-            "SELECT gid FROM join_requests WHERE rid = ?", (rid,)
+            "SELECT gid, uid, status FROM join_requests WHERE rid = ?", (rid,)
         )
         if not req_info:
-            return bool_res()[False]
-        gid = req_info[0][0]
+            clear_pending_notifications()
+            return json.dumps({"success": False, "error": "not_found"})
+        gid, req_uid, status = req_info[0][0], req_info[0][1], req_info[0][2]
         if not group_cursor.is_admin(gid, uid):
-            return bool_res()[False]
+            return json.dumps({"success": False, "error": "forbidden"})
+        if status != 'pending':
+            clear_pending_notifications()
+            return json.dumps({
+                "success": False, "error": "already_handled", "status": status,
+            })
         succeeded = group_cursor.handle_join_request(rid, approved)
-        if succeeded and approved:
-            settings = group_cursor.get_group_settings(gid)
-            req_data = group_cursor.get_join_requests(gid, status='approved')
-            for r in req_data:
-                if r["rid"] == rid:
-                    run_notification_side_effect("group.join.approved",
-                        lambda: notify_user(r["uid"], "group.join.approved",
-                            "入群申请已通过", "你加入群 {} 的申请已通过。".format(settings.get("groupname", str(gid))),
-                            sender=uid, meta={"gid": gid}))
-        return bool_res()[succeeded]
+        if not succeeded:
+            # 并发场景：另一群管抢先处理 / 用户已在群 / 人数上限 / 群已解散
+            recheck = group_cursor.query(
+                "SELECT status FROM join_requests WHERE rid = ?", (rid,)
+            )
+            if not recheck:
+                clear_pending_notifications()
+                return json.dumps({"success": False, "error": "not_found"})
+            if recheck[0][0] != 'pending':
+                clear_pending_notifications()
+                return json.dumps({
+                    "success": False,
+                    "error": "already_handled",
+                    "status": recheck[0][0],
+                })
+            return json.dumps({"success": False, "error": "unavailable"})
+        settings = group_cursor.get_group_settings(gid) or {}
+        # 清理其他群管待处理的入群申请通知，避免残留可点击按钮
+        clear_pending_notifications()
+        reviewers = []
+        if settings.get("creater") is not None:
+            reviewers = [settings["creater"]] + group_cursor.get_admin_uids(gid)
+        if reviewers:
+            run_notification_side_effect("group.join.resolved",
+                lambda: notify_users(reviewers, "group.join.resolved",
+                    "入群申请已处理",
+                    "该入群申请已被 {} 处理。".format(format_user_display(uid)),
+                    sender=uid,
+                    meta={
+                        "gid": gid,
+                        "rid": rid,
+                        "status": "approved" if approved else "rejected",
+                    },
+                    ephemeral=True))
+        if approved:
+            run_notification_side_effect("group.join.approved",
+                lambda: notify_user(req_uid, "group.join.approved",
+                    "入群申请已通过",
+                    "你加入群 {} 的申请已通过。".format(
+                        settings.get("groupname", str(gid))),
+                    sender=uid, meta={"gid": gid}))
+        return json.dumps({
+            "success": True,
+            "status": "approved" if approved else "rejected",
+        }, ensure_ascii=False)
 
     @api("/friend/list", methods=['POST'])
     def friend_list(req):
