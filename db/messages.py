@@ -835,11 +835,18 @@ class MessagesDb(Db):
 
     @staticmethod
     def _quote_preview(record: dict) -> dict:
+        content_type = record["content_type"]
+        if content_type in ("redirect", "forward"):
+            preview_content = ""
+        else:
+            preview_content = (
+                record["content"][:240] if record["content"] is not None else None
+            )
         preview = {
             "mid": record["mid"],
             "sender_uid": record["sender_uid"],
-            "content_type": record["content_type"],
-            "content": record["content"][:240] if record["content"] is not None else None,
+            "content_type": content_type,
+            "content": preview_content,
             "file_hash": record["file_hash"],
             "file_name": record.get("file_name"),
             "duration": record.get("duration"),
@@ -850,17 +857,25 @@ class MessagesDb(Db):
 
     @staticmethod
     def _redirect_entry(record: dict) -> dict:
-        """单条消息的转发快照"""
-        return {
+        """
+        单条消息的转发快照
+        """
+        content_type = record["content_type"]
+        if content_type == "plain":
+            content = record["content"] or ""
+        else:
+            content = ""
+        entry = {
             "mid": record["mid"],
             "sender_uid": record["sender_uid"],
-            "content": record["content"],
-            "content_type": record["content_type"],
-            "file_hash": record["file_hash"],
-            "file_name": record.get("file_name"),
-            "duration": record.get("duration"),
+            "content": content,
+            "content_type": content_type,
+            "file_hash": record["file_hash"] if content_type == "file" else None,
+            "file_name": record.get("file_name") if content_type == "file" else None,
+            "duration": record.get("duration") if content_type == "file" else None,
             "send_time": record["send_time"],
         }
+        return entry
 
     @staticmethod
     def _redirect_room_snapshot(room_key: str, group_name: str) -> dict:
@@ -868,9 +883,60 @@ class MessagesDb(Db):
             return {"type": "group", "id": room_key, "name": group_name}
         return {"type": "private", "id": room_key, "name": ""}
 
+    def build_forward_snapshot(self, forwarded_by: int, record: dict,
+                               sender_name: str = "",
+                               group_name: str = "") -> dict:
+        """
+        构造单条转发快照
+        """
+        content_type = record["content_type"]
+        content = ""
+        file_hash = None
+        file_name = None
+        duration = None
+        if content_type == "plain":
+            content = record["content"] or ""
+        elif content_type == "file":
+            file_hash = record["file_hash"]
+            file_name = record.get("file_name")
+            duration = record.get("duration")
+        elif content_type == "forward":
+            try:
+                inner = self.parse_redirect(record["content"]) or {}
+            except Exception:
+                inner = {}
+            inner_type = inner.get("content_type") or "plain"
+            if inner_type in ("plain", "file", "redirect"):
+                content_type = inner_type
+                if inner_type == "plain":
+                    content = inner.get("content") or ""
+                elif inner_type == "file":
+                    file_hash = inner.get("file_hash")
+                    file_name = inner.get("file_name")
+                    duration = inner.get("duration")
+        return {
+            "version": 1,
+            "kind": "forward",
+            "source_mid": record["mid"],
+            "source_room": self._redirect_room_snapshot(
+                record["room_key"], group_name
+            ),
+            "source_room_id": record["room_key"],
+            "sender_uid": record["sender_uid"],
+            "sender_name": sender_name or "",
+            "forwarded_by": forwarded_by,
+            "send_time": record["send_time"],
+            "content_type": content_type,
+            "content": content,
+            "file_hash": file_hash,
+            "file_name": file_name,
+            "duration": duration,
+        }
+
     def build_redirect_snapshot(self, sender_uid: int, mids: list,
                                 group_name: str = "") -> dict:
-        """按时间序冻结所选消息为合并转发
+        """
+        按时间序冻结所选消息为合并转发
         """
         records = self.get_messages_by_mids(mids)
         ordered = sorted(
@@ -923,7 +989,9 @@ class MessagesDb(Db):
             record["mentioned_uids"] = mentions.get(record["mid"], [])
         quote_mids = sorted({
             mid for record in records
-            for mid in (record["quote"], record["forwarded"]) if mid >= 0
+            for mid in (record["quote"],
+                        record["forwarded"] if record["content_type"] != "forward" else -1)
+            if mid >= 0
         })
         quote_map = {}
         if quote_mids:
@@ -946,10 +1014,13 @@ class MessagesDb(Db):
                 if quoted and self._same_conversation(record, quoted) else None
             )
             forwarded = quote_map.get(record["forwarded"])
-            record["forward_preview"] = (
-                self._quote_preview(forwarded)
-                if forwarded and self._same_conversation(record, forwarded) else None
-            )
+            if record["content_type"] == "forward":
+                record["forward_preview"] = None
+            else:
+                record["forward_preview"] = (
+                    self._quote_preview(forwarded)
+                    if forwarded and self._same_conversation(record, forwarded) else None
+                )
             self._redact_recalled(record)
         return records
 

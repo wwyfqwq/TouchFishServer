@@ -476,7 +476,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     # 写入路径
     _READONLY_BLOCKED_PATHS = frozenset({
         # 消息与会话设置
-        "/message/send", "/message/redirect", "/message/recall", "/message/edit",
+        "/message/send", "/message/forward", "/message/redirect", "/message/recall", "/message/edit",
         "/chat/preferences/update",
         # 好友关系
         "/friend/add_friend", "/friend/deal_ship",
@@ -6921,6 +6921,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 duration = None
             if quote < -1 or forwarded < -1 or (quote >= 0 and forwarded >= 0):
                 return json.dumps({"success": False, "error": "invalid_request"})
+            if forwarded >= 0 and not feature_gate(
+                    read_config(), "chat", "forward"):
+                return json.dumps({
+                    "success": False, "error": "feature_disabled_chat_forward",
+                })
             if content_type not in ("plain", "file"):
                 return json.dumps({"success": False, "error": "invalid_request"})
             file_hash = None
@@ -7128,11 +7133,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         except Exception:
             return json.dumps({"success": False, "error": "unavailable"})
 
-    @api("/message/redirect", methods=['POST'])
+    @api("/message/redirect", methods=['POST'], feature=("chat", "forward"))
     def redirect_messages(req):
         """
         合并转发
-        把同一房间内最多 100 条文本消息结为一条
+        把同一房间内最多 100 条消息结为一条（支持文本、文件与转发快照）
         """
         try:
             uid = req["uid"]
@@ -7178,9 +7183,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             room_keys = {r["room_key"] for r in selected}
             if len(room_keys) != 1:
                 return json.dumps({"success": False, "error": "invalid_request"})
-            if any(r["deleted"] for r in selected):
-                return json.dumps({"success": False, "error": "invalid_request"})
-            if any(r["content_type"] != "plain" for r in selected):
+            if any(r["deleted"] or r["content_type"] == "event" for r in selected):
                 return json.dumps({"success": False, "error": "invalid_request"})
 
             source = selected[0]
@@ -7280,6 +7283,148 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             response_message = dict(msg_record)
             response_message["content_type"] = "redirect"
+            return json.dumps({
+                "mid": msg_record["mid"], "client_mid": client_mid,
+                "status": "sent", "message": response_message,
+            }, ensure_ascii=False)
+        except Exception:
+            return json.dumps({"success": False, "error": "unavailable"})
+
+    @api("/message/forward", methods=['POST'], feature=("chat", "forward"))
+    def forward_message(req):
+        """
+        单条转发
+        """
+        try:
+            uid = req["uid"]
+            password = req["password"]
+            recipient = str(req["recipient"])
+            client_mid = req.get("client_mid")
+            try:
+                source_mid = int(req["mid"])
+            except (TypeError, ValueError):
+                return json.dumps({"success": False, "error": "invalid_request"})
+            if source_mid < 0:
+                return json.dumps({"success": False, "error": "invalid_request"})
+
+            if not verify_user(uid, password):
+                return json.dumps({"success": False, "error": "auth_failed"})
+            user_row = get_user_row(uid)
+            if user_row is None or user_row[4] in _BLOCKED_STATS:
+                return json.dumps({"success": False, "error": "banned"})
+
+            if recipient.startswith('U'):
+                target_uid = int(recipient[1:])
+                group_id = None
+            elif recipient.startswith('G'):
+                target_uid = 0
+                group_id = int(recipient[1:])
+            else:
+                return json.dumps({"success": False, "error": "invalid_request"})
+
+            if group_id is not None:
+                if not feature_gate(read_config(), "chat", "group_chat"):
+                    return {"error": "feature_disabled_group_chat"}
+            elif not feature_gate(read_config(), "chat", "private_chat"):
+                return {"error": "feature_disabled_private_chat"}
+
+            source = messages_cursor.get_message(source_mid)
+            if (source is None or source.get("deleted")
+                    or source.get("content_type") == "event"):
+                return json.dumps({"success": False, "error": "not_found"})
+
+            # 来源会话
+            src_group = source.get("group_id")
+            if src_group is not None:
+                if not group_cursor.is_member(src_group, uid):
+                    return json.dumps({"success": False, "error": "not_group_member"})
+            else:
+                if uid not in {source["sender_uid"], source["receiver_uid"]}:
+                    return json.dumps({"success": False, "error": "not_group_member"})
+
+            # 目标会话
+            if group_id is not None:
+                if not group_cursor.is_member(group_id, uid):
+                    return json.dumps({"success": False, "error": "not_group_member"})
+            else:
+                if not user_cursor.is_friend(uid, target_uid):
+                    return json.dumps({"success": False, "error": "not_friends"})
+
+            source_sender_name = get_username(source["sender_uid"]) or ""
+            source_group_name = ""
+            if src_group is not None:
+                settings = group_cursor.get_group_settings(src_group) or {}
+                source_group_name = settings.get("groupname", "") or ""
+            snapshot = messages_cursor.build_forward_snapshot(
+                uid, source,
+                sender_name=source_sender_name,
+                group_name=source_group_name,
+            )
+            snapshot_content = json.dumps(snapshot, ensure_ascii=False)
+
+            existing = messages_cursor.get_by_client_mid(uid, client_mid) \
+                if client_mid else None
+            if existing is not None:
+                existing["forward_preview"] = None
+                return json.dumps({
+                    "mid": existing["mid"], "client_mid": client_mid,
+                    "status": "sent", "message": existing,
+                }, ensure_ascii=False)
+
+            msg_record = messages_cursor.add_message(
+                uid, target_uid, snapshot_content,
+                content_type='forward', group_id=group_id,
+                client_mid=client_mid, forwarded=source_mid,
+            )
+            if msg_record.get("duplicate"):
+                existing = messages_cursor.get_message(msg_record["mid"])
+                if existing is not None:
+                    existing["forward_preview"] = None
+                return json.dumps({
+                    "mid": msg_record["mid"], "client_mid": client_mid,
+                    "status": "sent", "message": existing,
+                }, ensure_ascii=False)
+
+            notif = build_notification(
+                "message.forward", str(msg_record["send_time"]),
+                snapshot_content,
+                sender="G{}U{}".format(group_id, uid) if group_id else "U{}".format(uid),
+                meta={"quote": -1},
+            )
+            notif["mid"] = msg_record["mid"]
+            notif["client_mid"] = client_mid
+            notif["content_type"] = "forward"
+            notif["quote"] = -1
+            notif["forwarded"] = source_mid
+            notif["forward_preview"] = None
+            notif["mentioned_uids"] = []
+
+            if group_id:
+                notif["room_seq"] = msg_record.get("room_seq")
+                instant_contact.push_group_message(
+                    group_cursor.get_member_uids(group_id), uid, notif,
+                    respect_preferences=False)
+            else:
+                recv_notif = dict(notif)
+                recv_notif["room_id"] = "U{}".format(uid)
+                recv_notif["room_seq"] = msg_record.get("room_seq")
+                recv_notif["mentions_me"] = False
+                recv_notif["should_alert"] = True
+                sender_notif = dict(notif)
+                sender_notif["room_id"] = "U{}".format(target_uid)
+                sender_notif["room_seq"] = msg_record.get("room_seq")
+                sender_notif["mentions_me"] = False
+                sender_notif["should_alert"] = False
+                instant_contact.push_message(target_uid, recv_notif)
+                instant_contact.push_message(uid, sender_notif)
+                instant_contact.emit_private_read_receipt(
+                    uid, target_uid,
+                    messages_cursor.room_key_of(uid, target_uid),
+                    msg_record["mid"], msg_record.get("room_seq") or 0)
+
+            response_message = dict(msg_record)
+            response_message["content_type"] = "forward"
+            response_message["forward_preview"] = None
             return json.dumps({
                 "mid": msg_record["mid"], "client_mid": client_mid,
                 "status": "sent", "message": response_message,

@@ -25,6 +25,8 @@ FEATURE_DEFAULTS = {
         "edit_message": True,
         # 撤回
         "recall_message": True,
+        # 转发：合并转发 / 单条转发
+        "forward": True,
     },
     "friend": {
         # 拉黑 / 取消拉黑 / 黑名单列表
@@ -98,6 +100,7 @@ FEATURE_SPEC = [
     _spec("chat.group_manage", "chat", parent="chat.group_chat"),
     _spec("chat.edit_message", "chat"),
     _spec("chat.recall_message", "chat"),
+    _spec("chat.forward", "chat"),
     _spec("chat.read_receipt", "chat"),
     _spec("chat.friend_request", "friend"),
     _spec("friend.block", "friend"),

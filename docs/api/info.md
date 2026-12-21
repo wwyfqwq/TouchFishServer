@@ -140,7 +140,7 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 | `chat.group_create` / `chat.group_join` | 建群 / 入群与邀请 |
 | `chat.group_manage` | 群设置、管理员、精华、置顶、踢人、转让、解散 |
 | `chat.friend_request` / `friend.block` | 好友申请 / 拉黑 |
-| `chat.read_receipt` / `chat.edit_message` / `chat.recall_message` | 已读回执 / 编辑 / 撤回 |
+| `chat.read_receipt` / `chat.edit_message` / `chat.recall_message` / `chat.forward` | 已读回执 / 编辑 / 撤回 / 转发（单条与合并转发） |
 | `presence` | 好友在线状态 |
 | `forum` + `forum_ops.{create,post,comment,moderate}` | 论坛总开关与其子操作 |
 | `sticker` + `sticker_ops.{create,upload}` | 贴图总开关与其子操作 |

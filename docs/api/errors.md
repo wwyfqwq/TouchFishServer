@@ -61,6 +61,7 @@
 | `FEATURE_DISABLED_ANNOUNCEMENT` | Announcements are disabled on this server | 403 |
 | `FEATURE_DISABLED_CHAT_READ_RECEIPT` | Read receipts are disabled on this server | 403 |
 | `FEATURE_DISABLED_CHAT_EDIT_MESSAGE` | Editing messages is disabled on this server | 403 |
+| `FEATURE_DISABLED_CHAT_FORWARD` | Forwarding messages is disabled on this server | 403 |
 | `FEATURE_DISABLED_PRESENCE` | Presence is disabled on this server | 403 |
 | `RESOURCE_NOT_FOUND` | Requested resource was not found | 404 |
 | `RESOURCE_USER_NOT_FOUND` | User does not exist | 404 |

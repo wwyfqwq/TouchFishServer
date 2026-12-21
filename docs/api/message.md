@@ -23,7 +23,7 @@ TFV5 的消息系统由两部分组成：
     "receiver_uid" : <receiver_uid>,
     "group_id" : <group_id>,
     "content" : <content>,
-    "content_type" : "plain" | "file" | "redirect" | "event",
+    "content_type" : "plain" | "file" | "redirect" | "forward" | "event",
     "file_hash" : <file_hash>,
     "file_name" : <file_name_or_null>,
     "send_time" : <send_time>,
@@ -44,13 +44,13 @@ TFV5 的消息系统由两部分组成：
 
 - `<mid>`：服务端分配的消息唯一ID，自增。
 - `<client_mid>`：客户端生成的去重标识（可选）。同一 `client_mid` 的消息不会重复存储。
-- `<content_type>`：`"plain"` 表示文本消息，`"file"` 表示文件消息，`"redirect"` 表示合并转发快照，`"event"` 表示事件行（见下文"事件行"）。
+- `<content_type>`：`"plain"` 表示文本消息，`"file"` 表示文件消息，`"redirect"` 表示合并转发快照，`"forward"` 表示单条转发，`"event"` 表示事件行（见下文"事件行"）。
 - `<file_hash>`：文件消息的取件码（参见[文件文档](file.md)）。
 - `<file_name>`：文件消息发送时固化的展示名称，用于发送者后来删除个人文件所有权后仍能正确展示历史消息。
 - `<quote>`：回复（引用）的消息 `mid`，`-1` 表示不回复其他消息。被回复消息必须属于同一私聊或群聊。已撤回的消息也允许引用。
 - `<quote_preview>`：被回复消息的摘要，包含 `mid`、`sender_uid`、`content_type`、最多 240 字符的 `content`、`file_hash`、`deleted` 和 `deleted_at`。目标不存在或不属于同一会话时为 `null`。
-- `<forwarded>`：转发来源消息的 `mid`，`-1` 表示不是转发消息。转发来源必须属于同一私聊或群聊，且不能已经被撤回。
-- `<forward_preview>`：转发来源摘要，结构与 `quote_preview` 相同。目标不存在或不属于同一会话时为 `null`。
+- `<forwarded>`：转发来源消息的 `mid`，`-1` 表示不是转发消息。单条转发（`content_type = "forward"`）只把来源 `mid` 记入该字段与自身。
+- `<forward_preview>`：转发来源摘要，结构与 `quote_preview` 相同。目标不存在或不属于同一会话时为 `null`，`"forward"` / `"redirect"` 复合快照在摘要中的 `content` 为空。
 - `<file>`：文件消息的元数据，包含 `hash`、`file_name`、`filename`、`size`、`mime_type`、`extension`、`download_url` 和 `send_time`。非文件消息通常不包含该字段；若发送者后来删除了自己的文件所有权，按发送者查询的 `file_name` 和 `filename` 可能为 `null`。
 - `<deleted_at>`、`<deleted_by_uid>`：撤回时间和执行撤回的用户 uid。未撤回时为 `null`。
 - 当 `deleted = 1` 时，普通接口仍返回该消息作为撤回占位，但 `content` 和 `file_hash` 固定为 `null`。服务端不会从数据库中移除原始内容。
@@ -252,6 +252,39 @@ TFV5 的消息系统由两部分组成：
     "message" : <message_object>
 }
 ```
+
+### 单条转发
+
+- `^ POST /message/forward` 将一条已经发送的消息转发到任意可写会话。
+
+请求体：
+
+```json
+{
+    "recipient" : <recipient>,
+    "mid" : <source_mid>,
+    "client_mid" : <client_mid>
+}
+```
+
+- `<recipient>`（必填）是接收方，格式为 `"U<uid>"` 或 `"G<gid>"`。
+- `<mid>`（必填）是已发送来源消息的 `mid`：可以是自己或别人发送的消息，但必须未撤回且调用者能访问来源会话（群成员，或私聊参与者）。
+- `<client_mid>`（可选）客户端去重标识。
+
+服务端创建 `content_type = "forward"` 的消息，`content` 为版本化快照 JSON（含来源 `mid`、`sender_uid`、`sender_name`、`source_room`、`content_type`、`content`、`file_hash`、`file_name`、`duration` 等）。其中文本复制正文、文件只保留哈希/文件名等展示元数据。
+
+若来源是合并转发（`redirect`）等复合消息，则不携带其内部具体内容，仅保留转发标记。
+
+转发不会为快照里的文件新增引用计数，也不生成 `forward_preview`。受全局开关 `chat.forward` 控制（关闭时返回 `FEATURE_DISABLED_CHAT_FORWARD`）。
+
+### 合并转发
+
+- `^ POST /message/redirect` 将同一会话内最多 100 条消息冻结为 `content_type = "redirect"` 的合并转发快照。
+
+请求体：`recipient`、`mids`（来源消息 `mid` 数组）、`client_mid`（可选）。来源消息支持文本、文件以及已有的转发消息
+
+
+已撤回与事件行不可选。来源是复合消息（`redirect`/`forward`）时，快照仅保留来源标记，不再内嵌其内部正文。同样受全局开关 `chat.forward` 控制。
 
 失败返回 JSON 错误对象 `{"success": false, "error": "<错误码>"}`（**仅当请求声明了 `detail_error: true`**；未声明时按[错误文档](errors.md)继续回 bool 接口的纯文本）：`invalid_request` / `auth_failed` / `banned` /
 `not_friends` / `not_group_member` / `not_found` / `invalid_quote` / `message_too_long` / `file_unavailable` /
