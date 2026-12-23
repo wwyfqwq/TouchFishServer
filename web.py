@@ -5671,16 +5671,19 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             hashes = row[0]
             meta = file_cursor.get_metadata(hashes) or {}
             file_name = row[1] or ""
+            uploader_count = int(row[3] or 0)
+            content_ref_count = int(row[4] or 0)
             result.append({
                 "hash" : hashes,
                 "file_name" : file_name,
                 "upload_time" : row[2],
                 "size" : meta.get("size", 0) or resolve_file_size(hashes),
-                "ref_count" : 0,
-                "upload_user_count" : 0,
-                "mime_type" : mime_from_name(file_name or row[7] or ""),
+                "ref_count" : uploader_count + content_ref_count,
+                "upload_user_count" : uploader_count,
+                "content_ref_count" : content_ref_count,
+                "mime_type" : mime_from_name(file_name or row[5] or ""),
                 "file_type" : meta.get("file_type", "unknown"),
-                "extension" : row[7] or "",
+                "extension" : row[5] or "",
                 "download_url" : "/file/get_file/{}".format(hashes),
                 "width" : meta.get("width"),
                 "height" : meta.get("height"),
@@ -5773,6 +5776,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 pass
             hashes = row[1]
             meta = file_cursor.get_metadata(hashes) or {}
+            uploader_count = int(row[4] or 0)
+            content_ref_count = int(row[5] or 0)
             result.append({
                 "uid" : row[0],
                 "username" : username,
@@ -5780,15 +5785,104 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 "file_name" : row[2],
                 "upload_time" : row[3],
                 "size" : meta.get("size", 0) or resolve_file_size(hashes),
-                "ref_count" : 0,
-                "upload_user_count" : 0,
+                "ref_count" : uploader_count + content_ref_count,
+                "upload_user_count" : uploader_count,
+                "content_ref_count" : content_ref_count,
                 "sender" : "",
-                "mime_type" : mime_from_name(row[2] or row[9] or ""),
+                "mime_type" : mime_from_name(row[2] or row[6] or ""),
                 "file_type" : meta.get("file_type", "unknown"),
-                "extension" : row[9] or "",
+                "extension" : row[6] or "",
                 "download_url" : "/file/get_file/{}".format(hashes),
             })
         return json.dumps(result, ensure_ascii=False)
+
+    @api('/file/admin_get_file_details', methods=['POST'])
+    def admin_get_file_details(req):
+        """管理员查看单个文件明细"""
+        uid = req["uid"]
+        password = req["password"]
+        hashes = req.get("hash")
+        if not verify_user(uid, password):
+            return json.dumps({"success": False, "error": "auth_failed"})
+        user_row = get_user_row(uid)
+        if user_row is None:
+            return json.dumps({"success": False, "error": "invalid_request"})
+        user_stat = user_row[4]
+        if user_stat not in ['admin', 'root']:
+            return json.dumps({"success": False, "error": "forbidden"})
+        if not is_valid_file_hash(hashes):
+            return json.dumps({"success": False, "error": "invalid_request"})
+        if not file_cursor.file_exists(hashes):
+            return json.dumps({"success": False, "error": "not_found"})
+
+        meta = file_cursor.get_metadata(hashes) or {}
+        counts = file_cursor.get_file_counts(hashes)
+        uploader_count = counts["upload_user_count"]
+        content_ref_count = counts["content_ref_count"]
+        reference_limit = 200
+        reference_rows = file_cursor.get_live_references(
+            hashes, limit=reference_limit)
+
+        username_cache = {}
+
+        def resolve_username(user_uid):
+            if user_uid is None:
+                return ""
+            try:
+                key = int(user_uid)
+            except (TypeError, ValueError):
+                return ""
+            if key not in username_cache:
+                username = ""
+                try:
+                    uq = user_cursor.uid_query(key)
+                    if uq:
+                        username = uq[0][1] or ""
+                except Exception:
+                    username = ""
+                username_cache[key] = username
+            return username_cache[key]
+
+        uploaders = [
+            {
+                "uid" : int(owner_uid),
+                "username" : resolve_username(owner_uid),
+                "created_at" : created_at,
+            }
+            for owner_uid, created_at in file_cursor.get_uploaders(hashes)
+        ]
+        references = [
+            {
+                "source_type" : source_type,
+                "source_id" : str(source_id),
+                "referrer_uid" : (int(referrer_uid)
+                                  if referrer_uid is not None else None),
+                "referrer_username" : resolve_username(referrer_uid),
+                "created_at" : created_at,
+                "last_referenced_at" : last_referenced_at,
+            }
+            for source_type, source_id, referrer_uid, created_at, last_referenced_at
+            in reference_rows
+        ]
+        lifecycle = (file_cursor.lifecycle_states([hashes]) or {}).get(hashes) or {}
+        file_name = meta.get("file_name") or ""
+        extension = meta.get("extension") or ""
+        return json.dumps({
+            "hash" : hashes,
+            "file_name" : file_name,
+            "size" : meta.get("size", 0) or resolve_file_size(hashes),
+            "mime_type" : mime_from_name(file_name or extension),
+            "file_type" : meta.get("file_type", "unknown"),
+            "extension" : extension,
+            "state" : lifecycle.get("state", "active"),
+            "upload_user_count" : uploader_count,
+            "content_ref_count" : content_ref_count,
+            "ref_count" : uploader_count + content_ref_count,
+            "uploaders" : uploaders,
+            "references" : references,
+            "references_truncated" : content_ref_count > len(references),
+            "download_url" : "/file/get_file/{}".format(hashes),
+        }, ensure_ascii=False)
 
     @api('/file/admin_force_delete_file', methods=['POST'])
     def admin_force_delete_file(req):

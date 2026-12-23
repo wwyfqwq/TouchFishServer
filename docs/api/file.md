@@ -197,6 +197,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
         "size" : <size>,
         "ref_count" : <ref_count>,
         "upload_user_count" : <upload_user_count>,
+        "content_ref_count" : <content_ref_count>,
         "mime_type" : <mime_type>,
         "extension" : <extension>,
         "download_url" : "/file/get_file/<hash>"
@@ -338,13 +339,69 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
         "size" : <size>,
         "ref_count" : <ref_count>,
         "upload_user_count" : <upload_user_count>,
-        "sender" : <original_sender_uid>,
+        "content_ref_count" : <content_ref_count>,
+        "sender" : <deprecated, 恒为空字符串>,
         "mime_type" : <mime_type>,
         "extension" : <extension>,
         "download_url" : "/file/get_file/<hash>"
     }
 ]
 ```
+
+### 查看文件上传者与引用明细
+
+- `^ POST /file/admin_get_file_details` 查看指定文件的有效上传者列表与内容引用列表。
+
+请求体：
+
+```json
+{
+    "uid" : <operator_uid>,
+    "password" : <operator_password>,
+    "hash" : <hash>
+}
+```
+
+返回体（成功时直接返回对象；失败时返回 `{"success": false, "error": "..."}`）：
+
+```json
+{
+    "hash" : <hash>,
+    "file_name" : <file_name>,
+    "size" : <size>,
+    "mime_type" : <mime_type>,
+    "file_type" : <file_type>,
+    "extension" : <extension>,
+    "state" : <"active" | "pending_delete" | ...>,
+    "ref_count" : <有效上传者数 + 有效内容引用数>,
+    "upload_user_count" : <有效上传者数>,
+    "content_ref_count" : <有效内容引用数>,
+    "uploaders" : [
+        {
+            "uid" : <uploader_uid>,
+            "username" : <uploader_username>,
+            "created_at" : <首次登记为该文件上传者的时间>
+        }
+    ],
+    "references" : [
+        {
+            "source_type" : <"message" | "forum_post" | "sticker" | ...>,
+            "source_id" : <来源对象 ID>,
+            "referrer_uid" : <引用者 UID 或 null>,
+            "referrer_username" : <引用者用户名或空字符串>,
+            "created_at" : <首次引用时间>,
+            "last_referenced_at" : <最近引用时间>
+        }
+    ],
+    "references_truncated" : <是否因数量超过上限而只返回最近 200 条>,
+    "download_url" : "/file/get_file/<hash>"
+}
+```
+
+说明：
+- `uploaders` 按 `created_at` 升序排列，包含转存获得有效所有权的用户。
+- `references` 仅包含 `revoked = 0` 的有效内容引用（聊天消息、论坛帖子、表情等），按 `last_referenced_at` 倒序排列，最多返回最近 200 条。超出时 `references_truncated` 为 `true`，`content_ref_count` 仍为完整数量。
+- `sender` 字段已 `deprecated`，本接口不返回。
 
 ### 强行删除文件
 

@@ -689,6 +689,33 @@ class FileDb(Db):
         )
         return int(rows[0][0]) if rows else 0
 
+    def get_file_counts(self, hashes : str) -> dict:
+        """统计单个哈希的有效上传者数与有效内容引用"""
+        uploader_rows = self.query(
+            "SELECT COUNT(*) FROM file_uploaders WHERE hash = ?", (hashes,))
+        ref_rows = self.query(
+            "SELECT COUNT(*) FROM file_references WHERE hash = ? AND revoked = 0",
+            (hashes,))
+        return {
+            "upload_user_count": int(uploader_rows[0][0]) if uploader_rows else 0,
+            "content_ref_count": int(ref_rows[0][0]) if ref_rows else 0,
+        }
+
+    def get_uploaders(self, hashes : str):
+        """按上传时间升序列出有效上传者"""
+        return self.query(
+            "SELECT uid, created_at FROM file_uploaders WHERE hash = ? "
+            "ORDER BY created_at ASC, uid ASC", (hashes,))
+
+    def get_live_references(self, hashes : str, limit : int = 200):
+        """按最近引用时间倒序列出有效内容引用"""
+        return self.query(
+            "SELECT source_type, source_id, referrer_uid, created_at, "
+            "last_referenced_at FROM file_references "
+            "WHERE hash = ? AND revoked = 0 "
+            "ORDER BY last_referenced_at DESC, source_type ASC, source_id ASC "
+            "LIMIT ?", (hashes, int(limit)))
+
     def release_ownership(self, uid : int, hashes : str) -> dict:
         """
         释放所有权
@@ -795,8 +822,11 @@ class FileDb(Db):
 
     def get_user_files(self, uid : int):
         return self.query(
-            "SELECT uf.hash, uf.file_name, uf.upload_time, 0, 0, 0, "
-            "NULL, uf.extension "
+            "SELECT uf.hash, uf.file_name, uf.upload_time, "
+            "(SELECT COUNT(*) FROM file_uploaders fu WHERE fu.hash = uf.hash), "
+            "(SELECT COUNT(*) FROM file_references fr "
+            " WHERE fr.hash = uf.hash AND fr.revoked = 0), "
+            "uf.extension "
             "FROM user_file uf JOIN file f ON uf.hash = f.hash "
             "WHERE uf.uid = ? AND uf.active = TRUE",
             (uid,))
@@ -1054,20 +1084,18 @@ class FileDb(Db):
             return self._execute_with_retry(operation)
 
     def get_all_user_files(self, uid : int = None):
-        if uid is not None:
-            return self.query(
-                "SELECT uf.uid, uf.hash, uf.file_name, uf.upload_time, "
-                "0, 0, 0, NULL, "
-                "NULL, uf.extension "
-                "FROM user_file uf JOIN file f ON uf.hash = f.hash "
-                "WHERE uf.active = TRUE AND uf.uid = ?",
-                (uid,))
-        return self.query(
+        sql = (
             "SELECT uf.uid, uf.hash, uf.file_name, uf.upload_time, "
-            "0, 0, 0, NULL, "
-            "NULL, uf.extension "
+            "(SELECT COUNT(*) FROM file_uploaders fu WHERE fu.hash = uf.hash), "
+            "(SELECT COUNT(*) FROM file_references fr "
+            " WHERE fr.hash = uf.hash AND fr.revoked = 0), "
+            "uf.extension "
             "FROM user_file uf JOIN file f ON uf.hash = f.hash "
-            "WHERE uf.active = TRUE")
+            "WHERE uf.active = TRUE"
+        )
+        if uid is not None:
+            return self.query(sql + " AND uf.uid = ?", (uid,))
+        return self.query(sql)
 
     def force_delete_file(self, hashes : str):
         return self.delete_blob_relations(hashes)
