@@ -11,6 +11,11 @@ import time
 
 email_regex = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
 ALLOWED_USER_STATS = {"user", "banned", "admin", "root"}
+RESERVED_USERNAMES = {"everyone"}
+
+
+def is_reserved_username(username) -> bool:
+    return isinstance(username, str) and username.strip().lower() in RESERVED_USERNAMES
 _UNSET = object()
 _INSERT_TOKEN = "INSERT INTO tokens (jti, uid, issued_at, expires_at, ip, ua) VALUES (?, ?, ?, ?, ?, ?)"
 
@@ -71,6 +76,8 @@ class UserDb(Db):
             return False
         if " " in username:
             return False
+        if is_reserved_username(username):
+            return False
 
         existed = self.username_query(username)
         if not existed:
@@ -96,6 +103,8 @@ class UserDb(Db):
         if stat == "pending" and not email:
             return False
         if not isinstance(username, str) or len(username) > 20 or len(username) < 4 or " " in username:
+            return False
+        if is_reserved_username(username):
             return False
         if email is not None and not isinstance(email, str):
             return False
@@ -233,6 +242,8 @@ class UserDb(Db):
         if len(username) > 20 or len(username) < 4:
             return False
         if " " in username:
+            return False
+        if is_reserved_username(username):
             return False
 
         existed = self._fetchone_locked("SELECT uid FROM users WHERE username = ?", (username,))

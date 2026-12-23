@@ -8,6 +8,15 @@ import time
 GROUP_MEMBERS_MIGRATION = "group_members_v1"
 JOIN_POLICY_MIGRATION = "group_join_policy_v1"
 
+MAX_GROUP_NICKNAME_LENGTH = 20
+
+
+def can_edit_nickname(actor_role: int, target_role: int) -> bool:
+    """
+    修改他人群昵称
+    """
+    return actor_role >= 1 and actor_role > target_role
+
 # 加入策略：
 # - open          允许自由加入：任何人可直接加入
 # - approval      允许审批加入：任何人可申请，管理员审批
@@ -256,9 +265,16 @@ class GroupDb(Db):
                 uid INTEGER NOT NULL,
                 role INTEGER NOT NULL DEFAULT 0 CHECK(role IN (0, 1, 2)),
                 join_time REAL NOT NULL,
+                nickname TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (gid, uid)
             )
         """)
+        try:
+            self.execute(
+                "ALTER TABLE group_members ADD COLUMN nickname TEXT NOT NULL DEFAULT ''"
+            )
+        except Exception:
+            pass
         self.execute("CREATE INDEX IF NOT EXISTS idx_group_members_uid ON group_members(uid, gid)")
         self.execute(
             "CREATE INDEX IF NOT EXISTS idx_join_requests_gid_status "
@@ -519,6 +535,45 @@ class GroupDb(Db):
             return bool(rows)
         _, member_set = self._load_group_members_snapshot(gid)
         return int(uid) in member_set
+
+    def set_member_nickname(self, gid: int, uid: int, nickname: str) -> bool:
+        with self.lock:
+            def operation():
+                self.cursor.execute(
+                    "SELECT 1 FROM group_members WHERE gid = ? AND uid = ?",
+                    (gid, uid),
+                )
+                if self.cursor.fetchone() is None:
+                    self.conn.commit()
+                    return False
+                self.cursor.execute(
+                    "UPDATE group_members SET nickname = ? WHERE gid = ? AND uid = ?",
+                    (nickname, gid, uid),
+                )
+                self.conn.commit()
+                return True
+
+            return self._execute_with_retry(operation)
+
+    def get_member_nickname(self, gid: int, uid: int) -> str:
+        rows = self.query(
+            "SELECT nickname FROM group_members WHERE gid = ? AND uid = ?",
+            (gid, uid),
+        )
+        if not rows:
+            return ""
+        return rows[0][0] or ""
+
+    def get_member_nicknames(self, gid: int) -> dict:
+        rows = self.query(
+            "SELECT uid, nickname FROM group_members WHERE gid = ?",
+            (gid,),
+        )
+        result = {}
+        for uid, nickname in rows:
+            if nickname:
+                result[int(uid)] = nickname
+        return result
 
     def get_group_settings(self, gid: int) -> dict:
         row = self.query(

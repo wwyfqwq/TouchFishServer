@@ -22,7 +22,7 @@ import hmac
 import ipaddress
 import re
 from db import *
-from db.group import JOIN_POLICIES
+from db.group import JOIN_POLICIES, MAX_GROUP_NICKNAME_LENGTH, can_edit_nickname
 from db.sticker import StickerQuotaExceeded
 from db.punishments import PUNISHMENT_KINDS
 from db.user import (
@@ -486,6 +486,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         "/group/join", "/group/invite", "/group/invite_member",
         "/group/handle_join_request", "/group/leave", "/group/remove_member",
         "/group/add_admin", "/group/remove_admin", "/group/transfer_owner",
+        "/group/set_nickname",
         "/group/pin_message", "/group/unpin_message",
         "/group/add_essence", "/group/remove_essence",
         # 论坛
@@ -1174,6 +1175,41 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if username is not None:
             return "{} ({})".format(username, uid)
         return str(uid)
+
+    def group_sender_display_name(gid, uid):
+        """群聊内显示名"""
+        nickname = group_cursor.get_member_nickname(gid, uid)
+        if nickname:
+            return nickname
+        username = get_username(uid)
+        return username or ""
+
+    def apply_group_sender_names(records, gid):
+        """回填 sender_name"""
+        if not records:
+            return records
+        sender_uids = sorted({
+            int(record["sender_uid"]) for record in records
+            if record.get("sender_uid") is not None
+        })
+        if not sender_uids:
+            return records
+        placeholders = ",".join("?" * len(sender_uids))
+        rows = user_cursor.query(
+            "SELECT uid, username FROM users WHERE uid IN ({})".format(placeholders),
+            tuple(sender_uids),
+        )
+        name_map = {int(row[0]): row[1] for row in rows}
+        nicknames = group_cursor.get_member_nicknames(gid)
+        for record in records:
+            sender_uid = record.get("sender_uid")
+            if sender_uid is None:
+                continue
+            uid_int = int(sender_uid)
+            name = nicknames.get(uid_int) or name_map.get(uid_int)
+            if name:
+                record["sender_name"] = name
+        return records
 
     def verify_manager(uid, pwd):
         if not verify_user(uid, pwd):
@@ -6162,6 +6198,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         member_count = group_cursor.count_members(gid)
         preview_members = group_cursor.get_preview_members(gid, limit=10)
         name_map = {}
+        nicknames = group_cursor.get_member_nicknames(gid)
         if preview_members:
             placeholders = ",".join("?" * len(preview_members))
             rows = user_cursor.query(
@@ -6175,6 +6212,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             members.append({
                 "uid": muid,
                 "username": name_map.get(muid, "User {}".format(muid)),
+                "nickname": nicknames.get(int(muid), ""),
                 "role": role_name,
             })
         is_member = group_cursor.is_member(gid, uid)
@@ -6333,21 +6371,12 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                     selected.append(record)
             if selected:
                 selected = enrich_message_files(selected)
-                sender_uids = sorted({
-                    record.get("sender_uid") for record in selected
-                    if record.get("sender_uid") is not None
-                })
-                if sender_uids:
-                    placeholders = ",".join("?" * len(sender_uids))
-                    name_rows = user_cursor.query(
-                        "SELECT uid, username FROM users WHERE uid IN ({})".format(
-                            placeholders),
-                        tuple(sender_uids),
+                for record in selected:
+                    suid = record.get("sender_uid")
+                    record["sender_name"] = (
+                        group_sender_display_name(gid_int, suid)
+                        if suid is not None else None
                     )
-                    name_map = {row[0]: row[1] for row in name_rows}
-                    for record in selected:
-                        record["sender_name"] = name_map.get(
-                            record.get("sender_uid"))
                 messages = selected
         return json.dumps({
             "essence": mids,
@@ -6525,7 +6554,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         user_stat = user_row[4]
         if user_stat in _BLOCKED_STATS:
             return bool_res()[False]
-        if not group_cursor.is_admin(gid, uid) == 2:
+        role = group_cursor.is_admin(gid, uid)
+        if role < 1:
+            # 群主可改全部设置；管理员只能改群名
             return bool_res()[False]
         updates = {}
         for key in ("groupname", "enter_hint", "introduction",
@@ -6534,6 +6565,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                      "edit_messages"):
             if key in req:
                 updates[key] = req[key]
+        if role != 2 and set(updates) - {"groupname"}:
+            return bool_res()[False]
         if "join_policy" in updates and updates["join_policy"] not in JOIN_POLICIES:
             return bool_res()[False]
         if "groupname" in updates:
@@ -6648,6 +6681,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         member_uids = group_cursor.get_member_uids(gid)
         admin_uids = group_cursor.get_admin_uids(gid)
         settings = group_cursor.get_group_settings(gid)
+        nicknames = group_cursor.get_member_nicknames(gid)
         members = []
         if member_uids:
             placeholders = ",".join("?" * len(member_uids))
@@ -6661,9 +6695,48 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 members.append({
                     "uid": muid,
                     "username": name_map.get(muid, "User {}".format(muid)),
+                    "nickname": nicknames.get(int(muid), ""),
                     "role": role,
                 })
         return json.dumps({"members": members, "settings": settings}, ensure_ascii=False)
+
+    @api("/group/set_nickname", methods=['POST'], feature=("chat", "group_chat"))
+    def set_group_nickname(req):
+        """修改群内昵称"""
+        try:
+            uid = req["uid"]
+            password = req["password"]
+            gid = int(req["gid"])
+            raw_target = req.get("target_uid", uid)
+            if isinstance(raw_target, bool):
+                raise ValueError
+            target_uid = int(raw_target)
+        except (KeyError, TypeError, ValueError):
+            return bool_res()[False]
+        if not verify_user(uid, password):
+            return bool_res()[False]
+        user_row = get_user_row(uid)
+        if user_row is None:
+            return bool_res()[False]
+        if user_row[4] in _BLOCKED_STATS:
+            return bool_res()[False]
+        nickname = req.get("nickname", "")
+        if not isinstance(nickname, str):
+            return bool_res()[False]
+        clean = nickname.strip()
+        if len(clean) > MAX_GROUP_NICKNAME_LENGTH or any(
+                ch in clean for ch in "\r\n\t"):
+            return bool_res()[False]
+        if not group_cursor.is_member(gid, uid):
+            return bool_res()[False]
+        if not group_cursor.is_member(gid, target_uid):
+            return bool_res()[False]
+        if target_uid != uid:
+            actor_role = group_cursor.is_admin(gid, uid)
+            target_role = group_cursor.is_admin(gid, target_uid)
+            if not can_edit_nickname(actor_role, target_role):
+                return bool_res()[False]
+        return bool_res()[group_cursor.set_member_nickname(gid, target_uid, clean)]
 
     @api("/group/join", methods=['POST'], feature=("chat", "group_join"))
     def join_group(req):
@@ -7029,8 +7102,13 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             group_members = group_cursor.get_member_uids(group_id) if group_id is not None else []
             mentioned_uids = (
                 resolve_mentioned_uids(
-                    content, user_cursor, group_members if group_id is not None else [target_uid],
+                    content, user_cursor,
+                    group_members if group_id is not None else [target_uid],
                     exclude_uid=uid,
+                    expand_everyone=(
+                        group_id is not None
+                        and group_cursor.is_admin(group_id, uid) >= 1
+                    ),
                 ) if content_type == "plain" else []
             )
             msg_record = messages_cursor.add_message(
@@ -7090,6 +7168,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if group_id:
                 notif["group_id"] = group_id
                 notif["room_id"] = "G{}".format(group_id)
+                sender_name = group_sender_display_name(group_id, uid)
+                if sender_name:
+                    notif["sender_name"] = sender_name
             if file_hash:
                 notif["file_hash"] = file_hash
                 notif["file"] = file_metadata(file_hash, uid)
@@ -7121,6 +7202,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             response_message = dict(msg_record)
             response_message["mentioned_uids"] = mentioned_uids
+            if group_id:
+                sender_name = group_sender_display_name(group_id, uid)
+                if sender_name:
+                    response_message["sender_name"] = sender_name
             response_message["quote_preview"] = notif["quote_preview"]
             response_message["forward_preview"] = notif["forward_preview"]
             enrich_message_files([response_message])
@@ -7219,7 +7304,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 if entry_uid is None:
                     continue
                 if entry_uid not in _name_cache:
-                    _name_cache[entry_uid] = get_username(entry_uid)
+                    _name_cache[entry_uid] = (
+                        group_sender_display_name(src_group, entry_uid)
+                        if src_group is not None else get_username(entry_uid)
+                    ) or ""
                 sender_name = _name_cache[entry_uid]
                 if sender_name:
                     entry["sender_name"] = sender_name
@@ -7262,6 +7350,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             if group_id:
                 notif["room_seq"] = msg_record.get("room_seq")
+                sender_name = group_sender_display_name(group_id, uid)
+                if sender_name:
+                    notif["sender_name"] = sender_name
                 instant_contact.push_group_message(
                     group_cursor.get_member_uids(group_id), uid, notif, respect_preferences=False)
             else:
@@ -7350,7 +7441,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 if not user_cursor.is_friend(uid, target_uid):
                     return json.dumps({"success": False, "error": "not_friends"})
 
-            source_sender_name = get_username(source["sender_uid"]) or ""
+            source_sender_name = (
+                group_sender_display_name(src_group, source["sender_uid"])
+                if src_group is not None else (get_username(source["sender_uid"]) or "")
+            ) or ""
             source_group_name = ""
             if src_group is not None:
                 settings = group_cursor.get_group_settings(src_group) or {}
@@ -7401,6 +7495,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             if group_id:
                 notif["room_seq"] = msg_record.get("room_seq")
+                sender_name = group_sender_display_name(group_id, uid)
+                if sender_name:
+                    notif["sender_name"] = sender_name
                 instant_contact.push_group_message(
                     group_cursor.get_member_uids(group_id), uid, notif,
                     respect_preferences=False)
@@ -7869,6 +7966,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             after_mid=after_mid, around_mid=around_mid,
             include_events=include_events)
         records = messages_cursor.serialize_rows(rows)
+        if group_id is not None:
+            apply_group_sender_names(records, group_id)
         return enrich_message_files(records)
 
     @api("/message/search", methods=['POST'], feature=("search", "message"))
@@ -7935,8 +8034,14 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 tuple(sender_uids),
             )
             name_map = {row[0]: row[1] for row in name_rows}
+            nicknames = (
+                group_cursor.get_member_nicknames(group_id)
+                if group_id is not None else {}
+            )
             for record in records:
-                record["sender_name"] = name_map.get(record.get("sender_uid"))
+                suid = record.get("sender_uid")
+                nickname = nicknames.get(int(suid)) if suid is not None else None
+                record["sender_name"] = nickname or name_map.get(suid)
         return json.dumps({
             "success": True,
             "messages": records,
@@ -8012,6 +8117,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                         by_mid[r["mid"]] = r
                 records.sort(key=lambda r: (r.get("room_seq") or 0, r.get("mid") or 0))
 
+            if room_id.startswith('G'):
+                apply_group_sender_names(records, int(room_id[1:]))
             current_seq = messages_cursor.current_room_seq(room_key)
             return json.dumps({
                 "messages": enrich_message_files(records),

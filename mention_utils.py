@@ -3,9 +3,13 @@ import re
 
 _MENTION_RE = re.compile(r"(?<!\S)@([^\s@]+)")
 _TRAILING_PUNCTUATION = ",.!?;:，。！？；："
+EVERYONE_MENTION_NAME = "everyone"
 
 
-def resolve_mentioned_uids(content, user_cursor, allowed_uids=None, exclude_uid=None):
+def resolve_mentioned_uids(content, user_cursor, allowed_uids=None, exclude_uid=None, expand_everyone=False):
+    """
+    解析 @用户名
+    """
     if not isinstance(content, str) or "@" not in content:
         return []
     names = {
@@ -13,18 +17,23 @@ def resolve_mentioned_uids(content, user_cursor, allowed_uids=None, exclude_uid=
         for match in _MENTION_RE.finditer(content)
     }
     names.discard("")
-    if not names:
-        return []
-    placeholders = ",".join("?" * len(names))
-    rows = user_cursor.query(
-        "SELECT uid, username FROM users WHERE stat != 'banned' AND username IN ({})".format(placeholders),
-        tuple(names),
-    )
-    allowed = set(allowed_uids) if allowed_uids is not None else None
-    return sorted({
-        int(uid) for uid, _ in rows
-        if uid != exclude_uid and (allowed is None or uid in allowed)
-    })
+    mention_everyone = any(name.lower() == EVERYONE_MENTION_NAME for name in names)
+    names = {name for name in names if name.lower() != EVERYONE_MENTION_NAME}
+    allowed = set(int(uid) for uid in allowed_uids) if allowed_uids is not None else None
+    found = set()
+    if names:
+        placeholders = ",".join("?" * len(names))
+        rows = user_cursor.query(
+            "SELECT uid, username FROM users WHERE stat != 'banned' AND username IN ({})".format(placeholders),
+            tuple(names),
+        )
+        found.update(
+            int(uid) for uid, _ in rows
+            if int(uid) != exclude_uid and (allowed is None or int(uid) in allowed)
+        )
+    if mention_everyone and expand_everyone and allowed is not None:
+        found.update(uid for uid in allowed if uid != exclude_uid)
+    return sorted(found)
 
 
 def alert_from_preference(pref, uid, mentioned_uids) -> bool:

@@ -706,6 +706,20 @@ class InstantConnect():
         exists = self.group_cursor.get_group_settings(gid)
         return [], "not_group_member" if exists else "group_not_found"
 
+    def _resolve_group_mentions(self, gid, sender_uid, plain, members):
+        can_mention_all = self.group_cursor.is_admin(gid, sender_uid) >= 1
+        return resolve_mentioned_uids(
+            plain, self.user_cursor, members,
+            exclude_uid=sender_uid, expand_everyone=can_mention_all,
+        )
+
+    def _group_sender_display_name(self, gid, sender_uid):
+        nickname = self.group_cursor.get_member_nickname(gid, sender_uid)
+        if nickname:
+            return nickname
+        rows = self.user_cursor.uid_query(sender_uid)
+        return rows[0][1] if rows else ""
+
     def _verify_quote(self, quote_mid: int, kind: str, target_id: int, sender_uid: int) -> bool:
         if kind == 'G':
             return (self.group_cursor.is_member(target_id, sender_uid)
@@ -1535,7 +1549,7 @@ class InstantConnect():
             return {"action": "ack", "client_mid": client_mid, "status": "failed", "error": error}
         sender_str = "G{}U{}".format(gid, sender_uid)
         mentioned_uids = (
-            resolve_mentioned_uids(plain, self.user_cursor, members, exclude_uid=sender_uid)
+            self._resolve_group_mentions(gid, sender_uid, plain, members)
             if "@" in plain else []
         )
         msg_record = self.messages_cursor.add_message(
@@ -1565,6 +1579,9 @@ class InstantConnect():
             ),
             "mentioned_uids": mentioned_uids,
         }
+        sender_display_name = self._group_sender_display_name(gid, sender_uid)
+        if sender_display_name:
+            notif_dict["sender_name"] = sender_display_name
         online_uids = self.filter_online(members)
         preferences = (
             self.messages_cursor.get_room_preference_map(online_uids, notif_dict["room_id"])
@@ -1729,6 +1746,9 @@ class InstantConnect():
                 metadata["file_name"],
             )
         notif_dict["mentioned_uids"] = []
+        sender_display_name = self._group_sender_display_name(gid, sender_uid)
+        if sender_display_name:
+            notif_dict["sender_name"] = sender_display_name
         online_uids = self.filter_online(members)
         preferences = (
             self.messages_cursor.get_room_preference_map(online_uids, notif_dict["room_id"])
@@ -2088,8 +2108,8 @@ class InstantConnect():
                             continue
                         sender_str = "G{}U{}".format(gid, sender_uid)
                         mentioned_uids = await to_thread(
-                            resolve_mentioned_uids, plain, self.user_cursor, members,
-                            exclude_uid=sender_uid,
+                            self._resolve_group_mentions, gid, sender_uid,
+                            plain, members,
                         )
                         msg_record = await to_thread(
                             self.messages_cursor.add_message,
@@ -2128,6 +2148,11 @@ class InstantConnect():
                         else:
                             notif_dict["quote_preview"] = None
                         notif_dict["mentioned_uids"] = mentioned_uids
+                        sender_display_name = await to_thread(
+                            self._group_sender_display_name, gid, sender_uid
+                        )
+                        if sender_display_name:
+                            notif_dict["sender_name"] = sender_display_name
                         try:
                             await to_thread(self.push_group_message, members, sender_uid, notif_dict)
                         except Exception as e:
@@ -2303,6 +2328,11 @@ class InstantConnect():
                                 metadata["file_name"],
                             )
                         notif_dict["mentioned_uids"] = []
+                        sender_display_name = await to_thread(
+                            self._group_sender_display_name, gid, sender_uid,
+                        )
+                        if sender_display_name:
+                            notif_dict["sender_name"] = sender_display_name
                         try:
                             await to_thread(self.push_group_message, members, sender_uid, notif_dict)
                         except Exception as e:
