@@ -1,5 +1,5 @@
 from __future__ import annotations
-from db.dialect import SQLiteDialect
+from db.dialect import SQLiteDialect, MySQLDialect
 from db.tool import Db
 from hot_cache import HotCache, default_ttl_for_dialect
 from crypto import sha256, pwd_verify
@@ -323,17 +323,43 @@ class UserDb(Db):
             return 0
         return ret[0][0]
 
-    def count_users(self):
-        ret = self.query("SELECT COUNT(*) FROM users")
+    def _user_list_search_filter(self, query):
+        """管理员用户列表的搜索条件"""
+        keyword = (query or "").strip().lower()
+        if not keyword:
+            return "", ()
+        escaped = (
+            keyword.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        )
+        pattern = "%" + escaped + "%"
+        # MySQL CAST 只支持 CHAR
+        uid_text = "CHAR" if isinstance(self.dialect, MySQLDialect) else "TEXT"
+        clause = (
+            "WHERE (LOWER(COALESCE(username, '')) LIKE ? ESCAPE '!' "
+            "OR LOWER(COALESCE(email, '')) LIKE ? ESCAPE '!' "
+            "OR CAST(uid AS {}) LIKE ? ESCAPE '!')".format(uid_text)
+        )
+        return clause, (pattern, pattern, pattern)
+
+    def count_users(self, query=None):
+        where, params = self._user_list_search_filter(query)
+        ret = self.query("SELECT COUNT(*) FROM users " + where, params)
         if not ret:
             return 0
         return ret[0][0]
 
-    def list_users(self, limit=None, offset : int = 0):
-        command = "SELECT uid, username, email, stat, create_time, sign, introduction FROM users ORDER BY uid ASC"
+    def list_users(self, limit=None, offset : int = 0, query=None):
+        where, params = self._user_list_search_filter(query)
+        command = (
+            "SELECT uid, username, email, stat, create_time, sign, introduction "
+            "FROM users " + where + " ORDER BY uid ASC"
+        )
         if limit is None:
-            return self.query(command)
-        return self.query(command + " LIMIT ? OFFSET ?", (int(limit), int(offset)))
+            return self.query(command, params)
+        return self.query(
+            command + " LIMIT ? OFFSET ?",
+            params + (int(limit), int(offset)),
+        )
 
     def validate_email(self, email : str, current_uid=None):
         if not isinstance(email, str) or not re.fullmatch(email_regex, email):

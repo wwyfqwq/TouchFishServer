@@ -2913,41 +2913,24 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if verify_manager(uid, pwd) is None:
                 return json.dumps({"success": False, "error": "forbidden"})
 
-            requested_page_size = req.get("page_size", 50)
-            fetch_all = parse_bool_flag(req.get("fetch_all", False)) or str(requested_page_size) == "-1"
-            total = user_cursor.count_users()
+            offset = parse_int_setting(req.get("offset", 0), minimum=0)
+            limit = parse_int_setting(req.get("limit", 50), minimum=1)
+            limit = min(limit, 500)
+            raw_query = req.get("query")
+            if raw_query is not None and not isinstance(raw_query, str):
+                return json.dumps({"success": False, "error": "invalid_request"})
+            query = (raw_query or "").strip()
 
-            if fetch_all:
-                rows = user_cursor.list_users()
-                return json.dumps({
-                    "users" : [serialize_user_summary(row) for row in rows],
-                    "pagination" : {
-                        "page" : 1,
-                        "page_size" : len(rows),
-                        "total" : total,
-                        "total_pages" : 1 if total else 0,
-                        "has_more" : False
-                    },
-                    "fetch_all" : True
-                }, ensure_ascii=False)
-
-            page_size = parse_int_setting(requested_page_size, minimum=1)
-            page_size = min(page_size, 500)
-            page = parse_int_setting(req.get("page", 1), minimum=1)
-            offset = (page - 1) * page_size
-            rows = user_cursor.list_users(limit=page_size, offset=offset)
-            total_pages = (total + page_size - 1) // page_size if total else 0
+            total = user_cursor.count_users(query or None)
+            rows = user_cursor.list_users(
+                limit=limit, offset=offset, query=query or None)
 
             return json.dumps({
                 "users" : [serialize_user_summary(row) for row in rows],
-                "pagination" : {
-                    "page" : page,
-                    "page_size" : page_size,
-                    "total" : total,
-                    "total_pages" : total_pages,
-                    "has_more" : offset + len(rows) < total
-                },
-                "fetch_all" : False
+                "offset" : offset,
+                "limit" : limit,
+                "total" : total,
+                "has_more" : offset + len(rows) < total
             }, ensure_ascii=False)
         except Exception:
             return json.dumps({"success": False, "error": "unavailable"})

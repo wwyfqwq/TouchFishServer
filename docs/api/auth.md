@@ -171,7 +171,7 @@
 
 权限约束如下：
 
-- `root` 可操作所有账号，也可把账号角色修改为 `root`
+- `root` 可操作所有账号（包括其他同级 `root` 与 `root` 自己），也可把账号角色修改为 `root`
 - `admin` 只能操作 `user` 账号，且只能改成 `user`
 - `root` 账号只有 `root` 能修改
 - 服务端必须始终至少保留一个 `root`；最后一个 `root` 不能被降级，也不能被删除
@@ -308,13 +308,15 @@
 {
     "uid" : <operator_uid>,
     "password" : <operator_password>,
-    "page" : <page>,
-    "page_size" : <page_size>,
-    "fetch_all" : <fetch_all>
+    "offset" : <offset>,
+    "limit" : <limit>,
+    "query" : <optional search keyword>
 }
 ```
 
-其中 `page` 和 `page_size` 用于分页查询，默认分别为 `1` `50`；`page_size` 最大为 `500`。如果 `fetch_all=true` 或 `page_size=-1`，则一次性返回全部用户。
+其中 `offset` 为从 0 开始的偏移量（默认 `0`），`limit` 为本次返回上限（默认 `50`，最大 `500`）。
+
+`query` 可选，按用户名、邮箱或 UID 的子串在**全部用户**中搜索（不区分大小写的用户名/邮箱匹配），搜索时 `offset` 仍作用于过滤后的结果集。
 
 返回体：
 
@@ -331,16 +333,14 @@
             "introduction" : <introduction>
         }
     ],
-    "pagination" : {
-        "page" : <page>,
-        "page_size" : <page_size>,
-        "total" : <total>,
-        "total_pages" : <total_pages>,
-        "has_more" : <has_more>
-    },
-    "fetch_all" : <fetch_all>
+    "offset" : <offset>,
+    "limit" : <limit>,
+    "total" : <matching_total>,
+    "has_more" : <has_more>
 }
 ```
+
+`total` 为符合 `query` 条件（未传则全部）的用户总数，`has_more` 表示当前偏移之后是否还有更多用户。
 
 该接口要求操作者至少拥有 `admin` 权限。
 
