@@ -108,67 +108,56 @@ os.urandom(32)
 
 依照 API 要求，直接明文传输请求体即可。
 
-### 对于用户令牌类型（要求请求体包含用户的密码）
+### 认证方式（仅 access token）
 
-请按照[对于 secret 类型](#对于-secret-类型)的方法中，将你的请求体做混合加密。
+所有需要认证的接口以及 WebSocket 连接统一使用登录签发的会话 access token（请求体 `token` 字段 / WebSocket `AUTH.LOGIN.token`）。
 
-请求体中，除了 API 文档要求的那些，再包含两个键值对，内容为：
+> **破坏性变更**：不再接受请求体中的 `uid` + `password` 直接认证，也不再支持旧版 JWT（无 `sid` 的旧 token）以及外部 JWT 直接作为 bearer。旧版认证已完全移除，请求体里的 `uid`、`password` 字段（凭据类接口除外）不再参与身份认证。
 
-```json
-{
-    "uid" : <uid>,
-    "password" : <password>,
-    ...
-}
-```
-
-### JWT 认证（推荐）
-
-在 TFV5 的 5.0.0 以上版本，**推荐使用 JWT 替代在每次请求中携带 `uid` + `password`**。
-
-可极大减少服务器负担并支持更多功能！
-
-1. **登录**：在 `/auth/login` 的加密请求体中加入 `"jwt": true`：
+1. **登录**：调用 `/auth/login`，请求体携带 `uid`、`password`（可选 `device_id`、`device_name`、`platform`）：
 
    ```json
    {
        "uid": 0,
        "password": "xxx",
-       "jwt": true
+       "device_id": "device-uuid",
+       "device_name": "My Device",
+       "platform": 0
    }
    ```
 
-   成功后返回（同样为 AES 加密后的 JSON）：
+   成功后返回 access token 与 refresh token 对（AES 加密后的 JSON）：
 
    ```json
    {
-       "token": "<jwt>",
-       "expires_in": 604800,
+       "token": "<access_jwt>",
+       "refresh_token": "<refresh_token>",
+       "expires_in": 3600,
+       "refresh_expires_in": 604800,
        "expires_at": 1788748172
    }
    ```
 
-   - `expires_in` / `expires_at` 为 token 有效期（秒）与过期时间戳（秒）。
-   - 若达到该用户的最大 token 数（服务器配置 `jwt_max_per_user`），返回 `{"error": "token_limit_reached"}`。
-   - 凭据错误返回 `{"error": "auth_failed"}`。
-   - **注意**：旧版服务器无法识别 `jwt` 字段，会照旧返回 `"<timestamp>True/False"` 字符串——客户端可据此自动降级为旧版认证。
+   - `token` 为短期 access token，用于业务请求与 WebSocket 鉴权；`refresh_token` 用于 `/auth/refresh` 轮换会话。
+   - 若达到该用户的最大会话数（服务器配置 `jwt_max_per_user`），最早会话会被自动吊销，返回中附带 `revoked_oldest: true`。
+   - 凭据错误返回 `{"error": "auth_failed"}`；达到上限且无法替换旧会话返回 `{"error": "token_limit_reached"}`。
 
-2. **请求携带 token**：所有需要认证的 secret API，请求体中用 `token` 字段代替 `uid` + `password`：
+2. **请求携带 token**：所有需要认证的 secret API，请求体中携带 `token` 字段：
 
    ```json
    {
-       "token": "<jwt>",
+       "token": "<access_jwt>",
        ...
    }
    ```
 
-   token 与 `uid`/`password` 同时存在时，服务器优先校验 token。token 无效或过期时返回 `{"error": "token_expired"}`；token 所属会话被登录上限挤掉时返回 `{"error": "session_replaced"}`，被其他设备登出时返回 `{"error": "session_revoked"}`，被管理员强制下线时返回 `{"error": "session_terminated"}`。
+   未携带 token 的请求视为未认证；token 无效或过期时返回 `{"error": "token_expired"}`；token 所属会话被登录上限挤掉时返回 `{"error": "session_replaced"}`，被其他设备登出时返回 `{"error": "session_revoked"}`，被管理员强制下线时返回 `{"error": "session_terminated"}`。
 
 3. **会话探活**：`POST /auth/validate`（加密，携带 token）返回 `{"valid": true, "uid": 0, "stat": "root"}`，用于客户端启动时恢复会话。
 
-4. **吊销**：用户修改密码、被封禁或删除时，已签发的全部 JWT 立即失效（`auth_version` 计数），客户端将收到 `{"error": "token_expired"}` 并需要重新登录。单台设备可随时通过 `/auth/tokens/revoke` 单独吊销（见下文"设备管理"）；被吊销的设备会收到 `session_revoked`（被其他设备登出）、`session_replaced`（被登录上限挤掉）或 `session_terminated`（被管理员强制下线），便于客户端提示具体原因。
+4. **吊销**：用户修改密码、被封禁或删除时，已签发的全部 JWT 立即失效（`auth_version` 计数），客户端将收到 `{"error": "token_expired"}` 并需要重新登录。单台设备可随时通过 `/auth/sessions/revoke` 单独吊销（见下文"设备管理"）；被吊销的设备会收到 `session_revoked`（被其他设备登出）、`session_replaced`（被登录上限挤掉）或 `session_terminated`（被管理员强制下线），便于客户端提示具体原因。
 
-5. **会话数量**：服务器配置 `jwt_max_per_user`（默认 5）限制每用户可同时持有的 token 数量；`jwt_expires_seconds`（默认 604800，即 7 天）控制有效期。两者均可通过 `/auth/server_settings/update` 修改。
+5. **会话数量**：服务器配置 `jwt_max_per_user`（默认 5）限制每用户可同时持有的会话数量；`jwt_expires_seconds`（access token 有效期）与 `jwt_refresh_expires_seconds`（会话/refresh 有效期）均可通过 `/auth/server_settings/update` 修改。
 
 6. **设备（Token）管理**：签发时服务器会记录来源 IP 与 User-Agent。
 
@@ -191,21 +180,6 @@ os.urandom(32)
      ```
 
    - `POST /auth/tokens/revoke`（需认证），请求体 `{"jti": "<jti>"}` 移除指定 token：该 token 立即失效（后续请求返回 `{"error": "token_expired"}`），且其已建立的 WebSocket 连接会被主动断开（即"踢出设备"）。不能移除当前请求所用的 token（返回 `{"error": "current_token"}`）。
-
-### 旧版认证（uid + password）与兼容模式
-
-- 服务器配置 `legacy_auth_enabled`（默认开启）控制是否接受旧版认证。
-- 开启时，请求体携带 `uid` + `password` 的 secret API 照常工作；**若返回体为 JSON，将额外包含一个 `note` 字段**：
-
-  ```json
-  {
-      "note": "using uid and password for general authorization is deprecated, please use the jwt auth (see details in docs)",
-      ...
-  }
-  ```
-
-  > 字符串形式的返回体（如 `"<timestamp>True/False"`）无法携带 `note`。
-- 关闭时，旧版认证请求返回 `{"error": "auth_failed"}`；JWT 登录不受影响。
 
 ### 对于 secret 类型 API 的返回值
 

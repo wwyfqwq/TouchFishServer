@@ -20,9 +20,6 @@ import jwt_keys
 from json_store import atomic_output, file_lock, restrict_private_file
 
 
-LEGACY_NOTE = "using uid and password for general authorization is deprecated, please use the jwt auth (see details in docs)"
-
-
 def load_public_key(key_or_path):
     """加载 RSA/EC 公钥（PEM 字符串或文件路径）。
 

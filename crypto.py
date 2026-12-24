@@ -13,7 +13,6 @@ import json
 import functools
 
 from flask import make_response, request
-from jwt_tool import LEGACY_NOTE
 from json_store import restrict_private_file
 from error_codes import legacy_failure_body, normalize_error
 
@@ -83,18 +82,14 @@ def return_app_route(app, pri, auth_resolver=None, feature_checker=None, plainte
                             and not feature_checker(feature)):
                         ret = {"error": "feature_disabled_" + "_".join(feature)}
                     elif resolve_identity and auth_resolver is not None:
-                        ok, resolved = auth_resolver(content)
+                        ok, identity = auth_resolver(content)
                         if not ok:
-                            ret = resolved
+                            ret = identity
                         else:
-                            identity, legacy = resolved
                             if identity is not None:
                                 content["uid"] = identity["uid"]
                                 content.setdefault("password", "")
                             ret = func(content, *wrapper_args, **wrapper_kwargs)
-                            if legacy and isinstance(ret, dict) and "token" not in ret:
-                                ret = dict(ret)
-                                ret["note"] = LEGACY_NOTE
                     else:
                         ret = func(content, *wrapper_args, **wrapper_kwargs)
                     ret_status = 200

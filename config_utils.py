@@ -220,7 +220,6 @@ def merge_features(current, incoming) -> dict:
 SETTINGS_SPEC = [
     {"key": "server_name", "type": "str", "default": "TouchFish", "category": "general"},
     {"key": "media_features", "type": "bool", "default": True, "category": "general"},
-    {"key": "legacy_auth_enabled", "type": "bool", "default": True, "category": "security"},
     {"key": "jwt_expires_seconds", "type": "int", "min": 60, "default": 3600, "category": "security"},
     {"key": "jwt_refresh_expires_seconds", "type": "int", "min": 60, "default": 604800, "category": "security"},
     {"key": "jwt_max_per_user", "type": "int", "min": 0, "allow_unlimited": True, "default": 5, "category": "security"},

@@ -47,7 +47,7 @@
 | `ws_auth_concurrency` | `16` | WS 握手 RSA/JWT 并发工作线程许可数 |
 | `ws_auth_rate_limit` | `60` | 每真实 IP 每 60s 允许建连握手次数（`0` 不限） |
 | `ws_auth_fail_rate_limit` | `10` | 仅在 JWT 验签提取出可信 `uid` 后的每 `(ip, uid)` 60s 失败次数上限 |
-| `ws_auth_anon_fail_rate_limit` | `30` | 畸形首帧/验签失败/旧版密码错误的匿名每 IP 60s 失败上限（不阻断已持合法 JWT 用户） |
+| `ws_auth_anon_fail_rate_limit` | `30` | 畸形首帧/验签失败的匿名每 IP 60s 失败上限（不阻断已持合法 JWT 用户） |
 | `ws_msg_rate_limit` | `10` | 每 `uid` 每秒允许发送的 WS 消息条数（`0` 不限） |
 | `ws_hotpath_merged` | `true` | 合并 WS 消息热路径的 `to_thread` 调度，可热切 `false` 回滚旧路径 |
 

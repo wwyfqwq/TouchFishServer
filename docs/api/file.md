@@ -145,7 +145,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 }
 ```
 
-也可以使用兼容字段 `hash` 代替 `file_hash`。请求还需要按照主文档携带认证信息：旧版认证使用 `uid` 和 `password`，JWT 认证使用 `token`。
+也可以使用兼容字段 `hash` 代替 `file_hash`。请求还需要按照主文档携带认证信息：请求体携带 `token`（access token）。
 
 服务端会依次检查用户身份、封禁状态、文件名和扩展名、哈希格式，以及文件是否已在本地或对象存储中存在。文件不存在时不会报错，而是返回 `instant: false`，调用方应改用普通上传或分块上传。
 
@@ -184,7 +184,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 - `^ POST /file/get_user_files` 查看当前用户的所有已上传文件（仍存在的）。
 
-请求体：无（仅需 `uid` 和 `password`）。
+请求体：无（仅需 `token`）。
 
 返回体：
 
@@ -209,7 +209,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 - `^ POST /file/get_storage_info` 查看当前用户的存储使用情况。
 
-请求体：无（仅需 `uid` 和 `password`）。
+请求体：无（仅需 `token`）。
 
 返回体：
 
@@ -320,8 +320,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 ```json
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "target_uid" : <optional, 不填则查询所有用户>
 }
 ```
@@ -356,8 +355,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 ```json
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "hash" : <hash>
 }
 ```
@@ -411,8 +409,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 ```json
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "hash" : <hash>
 }
 ```

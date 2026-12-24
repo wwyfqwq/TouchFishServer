@@ -240,144 +240,67 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     def resolve_auth(content):
         """
-        加密请求解密后的身份解析（JWT 优先，其次旧版 uid+password）。
+        加密请求解密后的身份解析（仅接受本服会话 access token）。
         返回 (ok, result)：
-          ok=True: result = (identity dict 或 None, legacy bool)
+          ok=True: result = identity dict 或 None（未携带认证信息）
           ok=False: result = 错误响应 dict
         身份解析成功后设置 flask.g.auth_identity。
         """
         token = content.get("token")
-        if token:
-            # 本服签发 token：HS* 用 jwt_secret，非对称用密钥环（按 kid 选钥）
-            payload = jwt_tool.verify_local_token(jwt_secret, token, jwt_key_store)
-            if payload is not None:
-                try:
-                    uid = int(payload.get("sub"))
-                except (TypeError, ValueError):
-                    return False, {"error": "token_expired"}
-                jti = payload.get("jti")
-                sid = payload.get("sid")
-                if not sid:
-                    # 旧版 token（无 sid）
-                    return False, {"error": "token_expired"}
-                # 一条 JOIN 同时校验 token 登记 / 会话状态 / 用户存在 / auth_version，
-                # 避免每个请求 4 次往返。
-                row = user_cursor.resolve_session_identity(uid, jti, sid)
-                if row is None:
-                    # 会话可能不是"过期"，而是被登录上限挤掉或被其他设备登出。
-                    # 给出可区分的错误码，客户端才能提示正确原因而不是"无法连接"。
-                    ended = (user_cursor.session_end_reason(sid, uid)
-                             if user_cursor is not None else None)
-                    if ended == "session_limit":
-                        return False, {"error": "session_replaced"}
-                    if ended == "device_management":
-                        return False, {"error": "session_revoked"}
-                    if ended == "admin_revoke":
-                        return False, {"error": "session_terminated"}
-                    return False, {"error": "token_expired"}
-                auth_version = int(row[1])
-                if int(payload.get("av", -1)) != auth_version:
-                    return False, {"error": "token_expired"}
-                identity = {"uid": uid, "stat": row[0], "auth_version": auth_version, "jti": jti, "sid": sid, "external": False}
-                flask_g.auth_identity = identity
-                return True, (identity, False)
-
-            # 外部签发 token
-            external_issuers = read_config().get("jwt_external_issuers")
-            if external_issuers:
-                payload = jwt_tool.verify_external_token(token, external_issuers)
-                if payload is not None:
-                    token_use = payload.get("token_use")
-                    if token_use not in (None, "tfv5"):
-                        return False, {"error": "token_expired"}
-                    iss = payload.get("iss")
-                    sub = payload.get("sub")
-                    if not isinstance(iss, str) or not isinstance(sub, str) or not sub:
-                        return False, {"error": "token_expired"}
-                    uid = user_cursor.get_identity_uid(iss, sub)
-                    if uid is None:
-                        return False, {"error": "external_not_linked"}
-                    row = user_cursor.uid_query(uid)
-                    if not row:
-                        return False, {"error": "token_expired"}
-                    user_stat = row[0][4]
-                    if user_stat == "pending":
-                        return False, {"error": "pending_activation"}
-                    if user_stat == "banned" or _active_ban(int(uid)) is not None:
-                        return False, {"error": "account_banned"}
-                    auth_version = user_cursor.get_auth_version(uid)
-                    if "av" in payload and int(payload.get("av", -1)) != auth_version:
-                        return False, {"error": "token_expired"}
-                    identity = {"uid": int(uid), "stat": user_stat, "auth_version": auth_version, "jti": payload.get("jti"), "sid": payload.get("sid"), "external": True}
-                    flask_g.auth_identity = identity
-                    return True, (identity, False)
-
+        if not token:
+            return True, None
+        # 本服签发 token：HS* 用 jwt_secret，非对称用密钥环（按 kid 选钥）
+        payload = jwt_tool.verify_local_token(jwt_secret, token, jwt_key_store)
+        if payload is None:
             return False, {"error": "token_expired"}
-
-        uid = content.get("uid")
-        pwd = content.get("password")
-        if uid is None or pwd is None:
-            return True, (None, False)
-        if content.get("jwt"):
-            if not content.get("token"):
-                if not read_config().get("legacy_auth_enabled", True):
-                    return False, {"error": "auth_failed"}
-                # 旧版认证
-                if not user_cursor.verify_user(uid, pwd):
-                    return False, {"error": "auth_failed"}
-                row = user_cursor.uid_query(uid)
-                if not row:
-                    return False, {"error": "auth_failed"}
-                rejected = _legacy_account_rejection(uid, row)
-                if rejected is not None:
-                    return False, rejected
-                identity = {"uid": int(uid), "stat": row[0][4]}
-                flask_g.auth_identity = identity
-                return True, (identity, True)
-            # 带 token
-            return True, (None, False)
-        if not read_config().get("legacy_auth_enabled", True):
-            return False, {"error": "auth_failed"}
-        if not user_cursor.verify_user(uid, pwd):
-            return False, {"error": "auth_failed"}
-        row = user_cursor.uid_query(uid)
-        if not row:
-            return False, {"error": "auth_failed"}
-        rejected = _legacy_account_rejection(uid, row)
-        if rejected is not None:
-            return False, rejected
-        identity = {"uid": int(uid), "stat": row[0][4]}
+        try:
+            uid = int(payload.get("sub"))
+        except (TypeError, ValueError):
+            return False, {"error": "token_expired"}
+        jti = payload.get("jti")
+        sid = payload.get("sid")
+        # 无 jti / sid 的旧版 JWT 不再接受
+        if not jti or not sid:
+            return False, {"error": "token_expired"}
+        # 一条 JOIN 同时校验 token 登记 / 会话状态 / 用户存在 / auth_version
+        row = user_cursor.resolve_session_identity(uid, jti, sid)
+        if row is None:
+            # 会话可能不是过期
+            ended = (user_cursor.session_end_reason(sid, uid)
+                     if user_cursor is not None else None)
+            if ended == "session_limit":
+                return False, {"error": "session_replaced"}
+            if ended == "device_management":
+                return False, {"error": "session_revoked"}
+            if ended == "admin_revoke":
+                return False, {"error": "session_terminated"}
+            return False, {"error": "token_expired"}
+        auth_version = int(row[1])
+        if int(payload.get("av", -1)) != auth_version:
+            return False, {"error": "token_expired"}
+        identity = {
+            "uid": uid,
+            "stat": row[0],
+            "auth_version": auth_version,
+            "jti": jti,
+            "sid": sid,
+        }
         flask_g.auth_identity = identity
-        return True, (identity, True)
+        return True, identity
 
-    def _legacy_account_rejection(uid, row):
-        """legacy（uid+password）路径的账号状态拦截。
-
-        pending / banned 必须在这里拦：`_full_ban_rejection` 只查处罚表，
-        漏掉 users.stat，会让未激活账号绕过邮箱验证调用写接口。
-        """
-        stat = row[0][4] if row else None
-        if stat == "pending":
-            return {"error": "pending_activation"}
-        if stat == "banned":
-            return {"error": "account_banned"}
-        return _full_ban_rejection(int(uid))
-
-    def verify_user(uid, pwd):
-        """
-        请求已通过身份解析（JWT 或旧版）时返回返回返回
-        for 兼容性 we still need uidpwd
-        """
+    def verify_user(uid, pwd=None):
+        """请求已通过会话 access token 解析 & uid 与 token 主体一致。"""
         identity = flask_g.get("auth_identity")
-        if identity is not None and int(identity.get("uid", -1)) == int(uid):
-            return True
-        return user_cursor.verify_user(uid, pwd)
+        if identity is None:
+            return False
+        try:
+            return int(identity.get("uid", -1)) == int(uid)
+        except (TypeError, ValueError):
+            return False
 
     def verify_password_strict(uid, pwd):
-        """敏感操作的重认证：必须提供正确的当前密码，不接受 JWT 身份短路。
-
-        `verify_user` 在 token 身份匹配时直接放行（空密码也算通过），
-        这会让一枚被盗的 access token 直接完成改密/改邮箱，进而永久接管账号。
+        """
+        敏感操作的重认证
         """
         if not isinstance(pwd, str) or not pwd:
             return False
@@ -440,11 +363,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         return punishments_cursor.active_ban(uid)
 
     def _full_ban_rejection(uid):
-        """完全封禁连读都不允许。
-
-        本地/外部 JWT 由 `auth_version` 保证（封禁时 bump 会立刻失效），
-        但 legacy（uid+password）认证不校验版本，必须在这里补一道，
-        否则完全封禁的账号可以继续用密码读接口。
+        """
+        完全封禁
+        读都不允许
         """
         if _active_ban(uid) is not None:
             return {"error": "account_banned"}
@@ -910,7 +831,6 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "daily_sticker_pack_creation_limit" : cfg.get("daily_sticker_pack_creation_limit", -1),
             "max_sticker_size" : cfg.get("max_sticker_size", 1048576),
             "email_activate" : bool(cfg.get("email_activate")),
-            "legacy_auth_enabled" : bool(cfg.get("legacy_auth_enabled", True)),
             "transport_encryption_mode" : (
                 cfg.get("transport_encryption_mode")
                 if cfg.get("transport_encryption_mode") in ("required", "optional")
@@ -1750,18 +1670,13 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         try:
             uid = req["uid"]
             pwd = req["password"]
-            wants_jwt = req.get("jwt")
-            if not wants_jwt and not read_config().get("legacy_auth_enabled", True):
-                return {"error": "auth_failed"}
             account_error = password_login_error(uid, pwd)
             if account_error is not None:
                 return {"error": account_error}
-            if wants_jwt:
-                device_id = req.get("device_id")
-                device_name = req.get("device_name")
-                platform = req.get("platform", 0)
-                return create_session_for_user(uid, device_id, device_name, platform)
-            return bool_res()[True]
+            device_id = req.get("device_id")
+            device_name = req.get("device_name")
+            platform = req.get("platform", 0)
+            return create_session_for_user(uid, device_id, device_name, platform)
         except Exception:
             return bool_res()[False]
 
@@ -1779,7 +1694,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return {"error": "auth_failed"}
 
     def password_login_error(uid, pwd):
-        if not verify_user(uid, pwd):
+        if not user_cursor.verify_user(uid, pwd):
             return "auth_failed"
         row = get_user_row(uid)
         if row is None:
@@ -1794,24 +1709,6 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if row[4] == "pending":
             return "pending_activation"
         return None
-    def login_with_jwt(uid, pwd, device_id=None, device_name=None, platform=0):
-        """
-        JWT 登录
-        """
-        if not verify_user(uid, pwd):
-            return {"error": "auth_failed"}
-        row = user_cursor.uid_query(uid)
-        if row and row[0][4] == "pending":
-            # 独立错误码：客户端据此跳激活页，而不是显示"账号被封禁"
-            return {"error": "pending_activation"}
-        if row and row[0][4] == "banned":
-            # 封禁以处罚表为准；users.stat='banned' 只用于兼容历史数据
-            _sweep_legacy_ban(uid)
-            row = user_cursor.uid_query(uid)
-        if _active_ban(uid) is not None or (row and row[0][4] == "banned"):
-            return {"error": "account_banned"}
-        return create_session_for_user(uid, device_id, device_name, platform)
-
     def create_session_for_user(uid, device_id=None, device_name=None, platform=0):
         """
         为已通过身份校验的用户签发本地会话（access + refresh）
@@ -2323,7 +2220,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         """
         identity = flask_g.get("auth_identity")
         if identity is None:
-            return {"success": True}
+            return {"error": "not_authenticated"}
         sid = identity.get("sid")
         if sid:
             user_cursor.revoke_session(sid, identity["uid"], reason="logout")
@@ -2660,7 +2557,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     def resend_activation(req):
         uid = req["uid"]
         password = req["password"]
-        if not verify_user(uid, password):
+        if not user_cursor.verify_user(uid, password):
             return bool_res()[False]
         uid_row = get_user_row(uid)
         if uid_row is None or uid_row[4] == "banned" or _active_ban(uid_row[0]) is not None:
@@ -3308,11 +3205,6 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             if "hot_cache_ttl_seconds" in req:
                 updates["hot_cache_ttl_seconds"] = parse_int_setting(req["hot_cache_ttl_seconds"], minimum=0, allow_unlimited=True)
-
-            if "legacy_auth_enabled" in req:
-                if not isinstance(req["legacy_auth_enabled"], bool):
-                    return json.dumps({"success": False, "error": "invalid_request"})
-                updates["legacy_auth_enabled"] = req["legacy_auth_enabled"]
 
             if "jwt_expires_seconds" in req:
                 updates["jwt_expires_seconds"] = parse_int_setting(req["jwt_expires_seconds"], minimum=60)

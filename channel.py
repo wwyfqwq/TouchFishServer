@@ -208,8 +208,6 @@ class InstantConnect():
             jwt_keys.KeyStore("res/{}/secret".format(port_api))
             if jwt_key_store is None else jwt_key_store
         )
-        self.legacy_auth_enabled = True
-        self.external_issuers = []
         self._load_config()
         self.aes_key = dict()
         self.plain_sockets = set()
@@ -505,64 +503,36 @@ class InstantConnect():
         return (status not in ("pending", "banned") and
                 (self.punishments_cursor is None or self.punishments_cursor.active_ban(uid) is None))
 
-    def _verify_ws_password(self, uid, password):
-        if not self.legacy_auth_enabled or not self.user_cursor.verify_user(uid, password):
-            return None
-        rows = self.user_cursor.uid_query(uid)
-        if not rows or not self._allows_login(uid, rows[0][4]):
-            return None
-        return uid, None, None, None, None
-
     def _verify_ws_token(self, token: str):
         """
-        校验词元（bushi）
+        校验本服签发的会话 access 词元
         返回 (uid, jti, sid, auth_version, exp) 或 None。
         """
         def _check():
-            # 本服签发 token：HS* 用 jwt_secret，非对称用密钥环（按 kid 选钥）
             payload = jwt_tool.verify_local_token(
                 self.jwt_secret, token, self.jwt_key_store
             )
-            if payload is not None:
-                try:
-                    uid = int(payload.get("sub"))
-                except (TypeError, ValueError):
-                    return None
-                jti = payload.get("jti")
-                sid = payload.get("sid")
-                if not sid:
-                    return None
-                row = self.user_cursor.resolve_session_identity(uid, jti, sid)
-                if row is None or not self._allows_login(uid, row[0]):
-                    return None
-                if int(row[1]) != int(payload.get("av", -1)):
-                    return None
-                return (uid, jti, sid, int(row[1]), payload.get("exp"))
-
-            # 外部签发 token：与 HTTP 旧版直接接受路径保持一致（sub 必须是本地 uid 且 av 匹配）。
-            # 推荐仍先走 /auth/external/login 换成本地会话 token 再连 WS。
-            if not self.external_issuers:
-                return None
-            payload = jwt_tool.verify_external_token(token, self.external_issuers)
             if payload is None:
                 return None
             try:
                 uid = int(payload.get("sub"))
             except (TypeError, ValueError):
                 return None
-            rows = self.user_cursor.uid_query(uid)
-            if not rows or not self._allows_login(uid, rows[0][4]):
+            jti = payload.get("jti")
+            sid = payload.get("sid")
+            if not jti or not sid:
                 return None
-            auth_version = self.user_cursor.get_auth_version(uid)
-            if int(payload.get("av", -1)) != int(auth_version):
+            row = self.user_cursor.resolve_session_identity(uid, jti, sid)
+            if row is None or not self._allows_login(uid, row[0]):
                 return None
-            return (uid, payload.get("jti"), payload.get("sid"), int(auth_version), payload.get("exp"))
+            if int(row[1]) != int(payload.get("av", -1)):
+                return None
+            return (uid, jti, sid, int(row[1]), payload.get("exp"))
         return self._auth_work(_check)
 
     async def _ws_rejection_reason(self, token: str):
-        """WS 鉴权失败时，尽量给出与 HTTP 侧一致的吊销原因码。
-
-        只在失败路径调用；token 本身过期/验签失败时无法判定，返回空串。
+        """
+        WS 鉴权失败时，尽量给出与 HTTP 侧一致的原因
         """
         def _check():
             payload = jwt_tool.verify_local_token(
@@ -609,9 +579,6 @@ class InstantConnect():
             except Exception:
                 cfg = {}
         self.max_message_length = cfg.get("max_message_length", 10000)
-        self.legacy_auth_enabled = bool(cfg.get("legacy_auth_enabled", True))
-        raw_issuers = cfg.get("jwt_external_issuers")
-        self.external_issuers = raw_issuers if isinstance(raw_issuers, list) else []
         try:
             idle = float(cfg.get("ws_idle_timeout", 300))
         except (TypeError, ValueError):
@@ -849,7 +816,7 @@ class InstantConnect():
             "read_at" : None,
             "info" : notification
         }
-        self.push_raw(uid, {"type": "NOTIFICATION.NEW", "notification": record})
+        self._deliver_notification(uid, record, "NOTIFICATION.NEW")
         return record
 
     def notify_users(self, uid_notifications, ephemeral : bool = False) -> list:
@@ -1351,16 +1318,10 @@ class InstantConnect():
             elif self._is_anon_fail_blocked(client_ip):
                 raise _WsAuthRejected("rate_limited")
 
-        target = None if token else _parse_room_target("U{}".format(message.get("uid")))
         while True:
             with self._clients_lock:
                 revision = self._auth_revision
-            if token:
-                identity = await self._verify_ws_token(token)
-            elif target is not None and self.legacy_auth_enabled:
-                identity = await self._auth_work(self._verify_ws_password, target[1], message["password"])
-            else:
-                identity = None
+            identity = await self._verify_ws_token(token) if token else None
             if identity is None:
                 if client_ip is not None:
                     if token and verified_uid is not None:

@@ -206,11 +206,11 @@ CREATE TABLE IF NOT EXISTS punishment_migrations (
                     "WHERE id = ? AND revoked_at IS NULL",
                     (time.time(), revoker, pid_int),
                 )
-                changed = self.cursor.rowcount > 0
                 self.conn.commit()
                 if row is not None:
                     self._restriction_cache.invalidate(int(row[0]))
-                return changed
+                # 已撤销的记录再次撤销同样视为成功
+                return row is not None
             return self._execute_with_retry(operation)
 
     @staticmethod

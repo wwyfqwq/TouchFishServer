@@ -99,13 +99,41 @@ def decode_frame(aes_key: bytes, raw: str) -> dict:
 
 # ---------- 调用客户端 ----------
 
+def login_token(pub_key, uid: int, password: str) -> str:
+    """通过 HTTP /auth/login 获取会话 access token"""
+    import urllib.request
+    aes = os.urandom(32)
+    iv, ct = aes_encrypt(json.dumps({
+        "uid": uid,
+        "password": password,
+        "device_id": "call-demo-{}".format(uid),
+        "device_name": "call-demo",
+        "platform": 0,
+    }), aes)
+    payload = json.dumps({
+        "key": base64.b64encode(rsa_encrypt(pub_key, aes)).decode(),
+        "iv": base64.b64encode(iv).decode(),
+        "content": base64.b64encode(ct).decode(),
+    }).encode()
+    request = urllib.request.Request(
+        "http://127.0.0.1:{}/auth/login".format(PORT_API),
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        envelope = json.loads(response.read())
+    data = decode_frame(aes, json.dumps(envelope))
+    return data["token"]
+
+
 class WsClient:
     """模拟 TouchFish 客户端，完成加密握手。"""
 
     def __init__(self, pub_key, uid: int, password: str):
         self._pub  = pub_key
         self.uid   = uid
-        self._pwd  = password
+        self.token = login_token(pub_key, uid, password)
         self.aes   = os.urandom(32)
         self.ws    = None
         self._received: list[dict] = []
@@ -124,11 +152,10 @@ class WsClient:
             "type": "REQ.UPDATE_AES_KEY",
             "aes_key": base64.b64encode(enc_key).decode(),
         }))
-        # 2) AUTH.LOGIN（legacy）
+        # 2) AUTH.LOGIN（仅接受 access token）
         await self.ws.send(frame_plain(self.aes, {
             "type": "AUTH.LOGIN",
-            "uid": self.uid,
-            "password": self._pwd,
+            "token": self.token,
         }))
         # 等 LOGIN_SUCCEEDED
         raw = await asyncio.wait_for(self.ws.recv(), timeout=5.0)
@@ -240,7 +267,6 @@ def bootstrap_server():
         "user_storage_quota": 73400320,
         "max_user_storage_quota": 73400320,
         "max_sticker_storage_quota": 31457280,
-        "legacy_auth_enabled": True,
         "jwt_expires_seconds": 604800,
         "jwt_max_per_user": 5,
     }

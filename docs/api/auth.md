@@ -2,25 +2,19 @@
 
 **请确保在阅读本文档前阅读了[主文档](main.md)。**
 
-- `^ POST /auth/login` 校验用户密码与账号是否对应（请注意：该 API 携带的验证信息一定为用户名与密码，而不能使用 JWT 替代）
+- `^ POST /auth/login` 使用 UID 与密码换取会话令牌（access token + refresh token）
 
-**旧版，不推荐：直接使用 UID 和 密码 登录，见主文档。*
+> **注意**：旧版 UID+PASSWORD 直接认证、无 token 的布尔登录返回，以及无 `sid` 的旧版 JWT 已完全不再受支持，必须使用新版 Access Token + Refresh Token 认证。
 
 请求体：
 
 ```
 {
-
-}
-```
-
-返回：若身份核验成功，则返回值为时间戳加上 `True`。若身份核验失败，则返回值为时间戳加上 `False`。
-
-**JWT 登录（推荐）**：请求体中加入 `"jwt": true` 时返回 JWT：
-
-```
-{
-    "jwt": true
+    "uid" : <uid>,
+    "password" : <password>,
+    "device_id" : <optional device id>,
+    "device_name" : <optional device name>,
+    "platform" : <optional platform int, default 0>
 }
 ```
 
@@ -36,13 +30,14 @@
 }
 ```
 
-- `token` 为短期 access token（默认 3600 秒），用于业务请求。
+- `token` 为短期 access token（默认 3600 秒），用于业务请求与 WebSocket 鉴权。
 - `refresh_token` 为长期刷新凭证（默认 604800 秒），仅用于 `/auth/refresh` 轮换。
 - `expires_in` / `refresh_expires_in` 可分别通过配置 `jwt_expires_seconds` / `jwt_refresh_expires_seconds` 调整。
+- 达到单用户最大会话数时，最早的会话会被自动吊销，返回体额外包含 `"revoked_oldest": true`。
 
-凭据错误返回 `{"error": "auth_failed"}`；达到单用户最大会话数返回 `{"error": "token_limit_reached"}`。详见[主文档](main.md)的 JWT 认证章节。
+凭据错误返回 `{"error": "auth_failed"}`；达到单用户最大会话数且无法自动替换旧会话返回 `{"error": "token_limit_reached"}`；账号封禁返回 `{"error": "account_banned"}`；未激活返回 `{"error": "pending_activation"}`。详见[主文档](main.md)的认证章节。
 
-- `^ POST /auth/refresh` 用 refresh token 轮换会话（无需 access token / 旧版凭据）
+- `^ POST /auth/refresh` 用 refresh token 轮换会话（无需 access token）
 
 请求体：
 
@@ -52,13 +47,11 @@
 }
 ```
 
-成功返回与 JWT 登录相同的结构（新的 access token + 新的 refresh token，旧的 refresh token 立即失效）；refresh token 无效/过期返回 `{"error": "auth_failed"}`。
+成功返回与登录相同的结构（新的 access token + 新的 refresh token，旧的 refresh token 立即失效）；refresh token 无效/过期返回 `{"error": "auth_failed"}`。
 
 会话被主动吊销时返回可区分原因的错误码：被登录设备数上限挤掉为 `{"error": "session_replaced"}`，被其他设备登出为 `{"error": "session_revoked"}`，被管理员强制下线为 `{"error": "session_terminated"}`。access token 失效后，客户端应优先调用本接口续期，而非重新用密码登录。
 
-> **关于旧版 JWT（升级前签发）**：会话模型升级后，旧 token 已不再受 session 管理。服务端会拒绝这类 token（返回 `{"error": "token_expired"}`）
-
-- `^ POST /auth/validate` 会话探活（仅 JWT）
+- `^ POST /auth/validate` 会话探活（仅 access token）
 
 请求体：
 
@@ -72,7 +65,7 @@
 
 - `^ POST /auth/sessions/list` 列出当前用户的活跃会话（设备）列表（session 粒度）
 
-请求体：空（携带 `token`，或旧版 `uid` + `password`）。
+请求体：空（携带 `token`）。
 
 返回：`{"sessions": [{"session_id": ..., "created_at": <ts>, "last_seen_at": <ts>, "expires_at": <ts>, "ip": ..., "ua": ..., "is_current": <bool>}], "max_per_user": <n>}`；`is_current` 标记当前请求所属会话。
 
@@ -104,9 +97,9 @@
 
 - `^ POST /auth/logout` 登出：吊销当前请求所使用的 token
 
-请求体：空（携带 `token`，或旧版 `uid` + `password`）。
+请求体：空（携带 `token`）。
 
-返回：`{"success": true}`。当前 token 被吊销并立即失效，其 WebSocket 连接会被主动断开；旧版认证（无 token）直接返回成功。
+返回：`{"success": true}`。当前 token 被吊销并立即失效，其 WebSocket 连接会被主动断开。未携带有效 token 返回 `{"error": "not_authenticated"}`。
 
 - `^ POST  /auth/change_sign` 改变个性签名
 
@@ -195,8 +188,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "username" : <username>,
     "target_password" : <target_password>,
     "email" : <email>,
@@ -206,7 +198,7 @@
 }
 ```
 
-其中 `uid/password` 是操作者的凭据，`target_password` 是新建账号的密码。`new_auth` 可省略，默认值为 `user`；只接受 `user/admin/root`，
+其中 `token` 是操作者的会话 access token，`target_password` 是新建账号的密码。`new_auth` 可省略，默认值为 `user`；只接受 `user/admin/root`，
 `banned` 会被拒绝（封禁是处罚，建号之后用 `/auth/manage/ban`）。
 
 权限约束与上文一致：`root` 可创建任意角色账号，`admin` 只能创建 `user`。
@@ -219,8 +211,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "change_uid" : <target_uid>,
     "username" : <username>,
     "target_password" : <target_password>,
@@ -231,7 +222,7 @@
 }
 ```
 
-除 `uid/password/change_uid` 外，其余字段均为可选；仅会更新请求体里显式提供的字段。
+除 `token/change_uid` 外，其余字段均为可选；仅会更新请求体里显式提供的字段。
 
 `new_auth` 同样只接受 `user/admin/root`，目标账号处于封禁状态时不允许改角色
 （需先解除封禁）。
@@ -246,8 +237,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "change_uid" : <target_uid>
 }
 ```
@@ -273,8 +263,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "change_uid" : <target_uid>
 }
 ```
@@ -290,8 +279,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "change_uid" : <target_uid>
 }
 ```
@@ -306,8 +294,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "offset" : <offset>,
     "limit" : <limit>,
     "query" : <optional search keyword>
@@ -354,8 +341,7 @@
 
 ```
 {
-    "uid" : <root_uid>,
-    "password" : <root_password>
+    "token" : <access_token>
 }
 ```
 
@@ -403,8 +389,7 @@
 
 ```
 {
-    "uid" : <root_uid>,
-    "password" : <root_password>,
+    "token" : <access_token>,
     "server_name" : <server_name>,
     "captcha" : <captcha>,
     "file_last_time" : <file_last_time>,
@@ -445,8 +430,7 @@
 
 ```
 {
-    "uid" : <operator_uid>,
-    "password" : <operator_password>,
+    "token" : <access_token>,
     "type" : <asset_type>,
     "pic" : <base64_png>
 }
@@ -463,8 +447,7 @@
 
 ```
 {
-    "uid" : <root_uid>,
-    "password" : <root_password>,
+    "token" : <access_token>,
     "change_to" : <new_stat>,
     "captcha_provider" : <captcha_provider>,
     "captcha_site_key" : <captcha_site_key>,
@@ -988,17 +971,15 @@ GET /auth/platform/status?iss=<issuer>&sub=<平台用户标识>
 > 注意：`status` 不校验调用方身份（除上述 IP/令牌外），会返回该身份对应的 uid 与用户名。
 > 这正是必须配共享令牌的原因。
 
-### 校验流程与旧版路径
+### 校验流程
 
 `resolve_auth` 的 token 校验顺序：
 
-1. 先用本服签名密钥验签：默认 HS256 用 `jwt_secret`；配置非对称算法后按 header 的 `kid` 从密钥环选钥。本服 token 还要通过 `jti` 登记 + `sid` 会话 + `auth_version` 校验；
-2. 本服验签失败时，若配置了 `jwt_external_issuers`，先按未验签的 `iss` 选中配置条目，再按 `kid` 从静态/远程 JWKS 选钥，验签并校验 `iss`/`aud`/`exp`/`required_claims`；
-3. 都失败返回 `token_expired`。
+1. 先用本服签名密钥验签：默认 HS256 用 `jwt_secret`；配置非对称算法后按 header 的 `kid` 从密钥环选钥。本服 token 还要通过 `jti` 登记 + `sid` 会话 + `auth_version` 校验；无 `sid` 的旧版 JWT 一律拒绝；
+2. 外部签发的 JWT 不能直接作为 bearer 使用，必须先经 `/auth/external/login` 换取本地会话 access token；
+3. 其他 token 返回 `token_expired`。
 
 HTTP 的 `token` 字段与 WebSocket 的 `AUTH.LOGIN.token` 使用同一套验签逻辑；HS256 与 RS/ES 等算法切换后两端行为一致。
-
-**旧版直接接受（legacy，不推荐）**：外部 token 也可以直接放在普通请求的 `token` 字段中作为 bearer 使用（不产生本地会话，逐请求验签）。该路径要求 token 携带 `av` claim 且 `sub` 必须是已存在的本地 uid（整数），`av` 外部平台无法自行得知，仅适合能读取本服状态的深度集成场景。新接入请使用 `/auth/external/login`。
 
 ### 安全说明
 
@@ -1012,7 +993,7 @@ HTTP 的 `token` 字段与 WebSocket 的 `AUTH.LOGIN.token` 使用同一套验�
 - 完整的 OAuth 2.0 / OIDC Provider
 - `sub` 必须为字符串（PyJWT 会校验），非字符串 `sub` 的签发方需要调整；
 - 自动建号不支持指定初始权限（固定为 `user`）
-- 外部 token 的 `sub` 不会被直接映射为本地 uid；直接 bearer 路径仍要求 `av` 且 `sub` 为本地 uid（见上文 legacy 说明）
+- 外部 token 的 `sub` 不会被直接映射为本地 uid；外部 JWT 不能直接作为 bearer 使用，必须先经 `/auth/external/login` 换取本地会话 access token；
 
 ## 本服作为签发方（非对称 JWT / JWKS / Discovery）
 
