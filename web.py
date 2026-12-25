@@ -977,6 +977,17 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return None
         return filename
 
+    def normalize_sticker_token(value):
+        """贴图包前缀/贴图代码"""
+        if not isinstance(value, str):
+            return None
+        value = value.strip()
+        if not value or len(value) > 64:
+            return None
+        if any(ch.isspace() or ch in ":+/\\" for ch in value):
+            return None
+        return value
+
     def read_allowed_file_extensions(cfg):
         raw_value = cfg.get("allowed_file_extensions")
         if raw_value is None:
@@ -3707,12 +3718,15 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     @api("/sticker/pack/create", methods=["POST"], feature=("sticker_ops", "create"))
     def create_sticker_pack(req):
         uid, password = req.get("uid"), req.get("password")
-        name, prefix = req.get("name"), req.get("prefix")
-        if sticker_cursor is None or not verify_user(uid, password) or not isinstance(name, str) or not name.strip() or not isinstance(prefix, str) or not prefix.strip():
+        raw_name, prefix = req.get("name"), req.get("prefix")
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        normalized_prefix = normalize_sticker_token(prefix)
+        if (sticker_cursor is None or not verify_user(uid, password)
+                or not name or normalized_prefix is None):
             return json.dumps({"success": False, "error": "invalid_request"})
         cfg = read_config()
         local_day = datetime.now().date().isoformat()
-        pack_id, error = sticker_cursor.create_pack(uid, name.strip(), str(req.get("description", "")).strip(), prefix.strip(), local_day, int(cfg.get("max_sticker_packs_per_user", 24)), int(cfg.get("daily_sticker_pack_creation_limit", -1)), _sticker_exempt(uid))
+        pack_id, error = sticker_cursor.create_pack(uid, name, str(req.get("description", "")).strip(), normalized_prefix, local_day, int(cfg.get("max_sticker_packs_per_user", 24)), int(cfg.get("daily_sticker_pack_creation_limit", -1)), _sticker_exempt(uid))
         if error:
             return json.dumps({"success": False, "error": error})
         return json.dumps({"success": True, "pack": _sticker_pack_dict(sticker_cursor.get_pack(pack_id))}, ensure_ascii=False)
@@ -3720,9 +3734,22 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     @api("/sticker/item/create", methods=["POST"], feature=("sticker_ops", "create"))
     def create_sticker_item(req):
         uid, password = req.get("uid"), req.get("password")
-        pack_id, slug, file_hash = req.get("pack_id"), req.get("slug"), req.get("file_hash")
-        if sticker_cursor is None or not verify_user(uid, password) or not all(isinstance(value, str) and value for value in (pack_id, slug, file_hash)):
+        pack_id, file_hash = req.get("pack_id"), req.get("file_hash")
+        slug = normalize_sticker_token(req.get("slug"))
+        raw_name = req.get("name")
+        if raw_name is None:
+            name = None
+        elif isinstance(raw_name, str):
+            name = raw_name.strip() or None
+        else:
+            name = None
+        if (sticker_cursor is None or not verify_user(uid, password)
+                or not all(isinstance(value, str) and value for value in (pack_id, file_hash))
+                or slug is None
+                or (raw_name is not None and name is None and raw_name != "")):
             return json.dumps({"success": False, "error": "invalid_request"})
+        if isinstance(name, str) and len(name) > 64:
+            name = name[:64]
         # 贴图文件现由 sticker.db 独立管理
         sticker_managed = sticker_cursor.has_active_user_sticker(uid, file_hash)
         if not sticker_managed and not file_cursor.has_active_user_file(uid, file_hash):
@@ -3741,7 +3768,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         max_sticker_size = cfg.get("max_sticker_size", 1048576)
         if max_sticker_size != -1 and sticker_size > max_sticker_size:
             return json.dumps({"success": False, "error": "sticker_too_large"})
-        sticker_id, error = sticker_cursor.create_sticker(uid, pack_id, slug.strip(), req.get("name"), file_hash, file_type, int(req.get("size", 0)), int(req.get("mode", 0)), int(cfg.get("max_stickers_per_pack", 24)), _sticker_exempt(uid))
+        sticker_id, error = sticker_cursor.create_sticker(uid, pack_id, slug, name, file_hash, file_type, int(req.get("size", 0)), int(req.get("mode", 0)), int(cfg.get("max_stickers_per_pack", 24)), _sticker_exempt(uid))
         if error:
             return json.dumps({"success": False, "error": error})
         item = sticker_cursor.query("SELECT id, pack_id, slug, name, file_hash, file_type, position, render_size, render_mode, created_at FROM stickers WHERE id = ?", (sticker_id,))[0]
@@ -3757,10 +3784,13 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         name = req.get("name"); prefix = req.get("prefix"); description = req.get("description")
         if name is not None and (not isinstance(name, str) or not name.strip()):
             return json.dumps({"success": False, "error": "invalid_request"})
-        if prefix is not None and (not isinstance(prefix, str) or not prefix.strip()):
-            return json.dumps({"success": False, "error": "invalid_request"})
+        normalized_prefix = None
+        if prefix is not None:
+            normalized_prefix = normalize_sticker_token(prefix)
+            if normalized_prefix is None:
+                return json.dumps({"success": False, "error": "invalid_request"})
         try:
-            sticker_cursor.update_pack(pack_id, name=name.strip() if isinstance(name, str) else None, description=description.strip() if isinstance(description, str) else None, prefix=prefix.strip() if isinstance(prefix, str) else None)
+            sticker_cursor.update_pack(pack_id, name=name.strip() if isinstance(name, str) else None, description=description.strip() if isinstance(description, str) else None, prefix=normalized_prefix)
         except Exception:
             return json.dumps({"success": False, "error": "conflict"})
         return json.dumps({"success": True, "pack": _sticker_pack_dict(sticker_cursor.get_pack(pack_id))}, ensure_ascii=False)
