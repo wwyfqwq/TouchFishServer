@@ -74,7 +74,47 @@ TFV5 API 分为两类：secret 和 public。
 
 **务必先获取服务器的 RSA 密钥并校对**。
 
-标准请求体如下：
+新客户端使用 V2；旧客户端可以继续发送不含 `v` 的 V1 信封。
+
+WebSocket 使用[独立握手和帧格式](notification.md#建立连接)。
+
+#### V2 请求（推荐）
+
+**V2 提供更加强大的安全性保护，但仍然基于 RSA + AES，不保证量子安全**
+
+（至于现在要不要关心量子安全不如去问 Anthropic）
+
+以 `POST /auth/validate` 为例，外层 JSON 如下。
+
+
+示例时间戳仅用于说明格式。
+
+```json
+{
+    "v": 2,
+    "ts": 1700000000,
+    "iv": "<Base64 随机数>",
+    "key": "<Base64 RSA 密文>",
+    "content": "<Base64 密文及认证标签>"
+}
+```
+
+1. 每次请求用安全随机数生成器生成**全新的 32 字节 AES 密钥**和 12 字节 IV。将 IV 首字节最高位置 0。`ts` 是 Unix 时间戳，单位为秒，`v` 和 `ts` 都是 JSON 整数。
+2. 将 ASCII 前缀 `TFHTTP2:` 与原始密钥字节拼接，用服务器 RSA 公钥加密。使用 OAEP，摘要和 MGF1 均为 SHA-256，标签为空。结果放入 `key`。
+3. 将业务 JSON 对象（包括需要的 `token`、`detail_error` 等）编码为 UTF-8，用 AES-256-GCM 加密。附加认证数据（AAD）为 UTF-8 字符串 `TFHTTP2:POST:<路径>:<ts>`，例如 `TFHTTP2:POST:/auth/validate:1700000000`。路径以服务端实际收到的 `request.path` 为准，不含域名、查询串或代理已剥离的前缀。
+4. 将密文和 16 字节认证标签按此顺序拼接，放入 `content`。`iv`、`key`、`content` 均用标准 Base64 编码，不换行。
+
+服务端只接受与当前时间相差不超过 300 秒的请求。信封通过认证后，服务端在调用业务处理函数前原子登记密钥摘要。同一请求密钥在有效窗口内只能使用一次，即使业务处理失败也不会撤销登记。
+
+**重试时重新生成密钥、IV 和时间戳。** 
+
+如果写请求超时，先确认操作结果重新加密的请求会被视为新请求。
+
+信封去重不能替代业务幂等。
+
+#### V1 请求（仅兼容旧客户端）
+
+V1 使用 RSA-OAEP（SHA-256、MGF1-SHA-256、空标签）直接包裹原始 AES 密钥，业务数据使用 AES-CBC 和 PKCS#7 填充。V1 不具备 V2 的安全保证。请求体如下：
 
 ```json
 {
@@ -183,7 +223,24 @@ os.urandom(32)
 
 ### 对于 secret 类型 API 的返回值
 
-其返回值为：
+#### V2 响应
+
+```json
+{"v": 2, "iv": "<Base64 随机数>", "content": "<Base64 密文及认证标签>"}
+```
+
+响应沿用本次请求的 AES 密钥，使用新的 12 字节 IV，首字节最高位为 1。AAD 为 `TFHTTP2:response:<实际 HTTP 状态码>` 的 UTF-8 字节，例如 `TFHTTP2:response:200`。按请求相同的方式拆分密文和标签，验证通过后再解析业务内容。代理应保留原始 HTTP 状态码。
+
+以下是信封错误，不是加密的业务错误，无需降级处理或切换协议版本。
+
+| HTTP 状态 | 文本 | 处理建议 |
+| --- | --- | --- |
+| 400 | `Invalid envelope` | 检查版本、时间、密钥是否复用、路径与认证参数。 |
+| 503 | `Service unavailable` | 服务端无法登记去重记录，未执行业务。检查数据库目录权限、磁盘及锁状态。 |
+
+#### V1 响应
+
+响应仍为：
 
 ```
 {
@@ -196,22 +253,9 @@ os.urandom(32)
 
 服务器还会用这个 iv 和请求体中的 AES key 加密 API 文档中规定的返回体的字符串格式，生成的 Bytes **用 Base64 编码后再用 UTF-8 解码成字符串，传入 `<content>`**。
 
-## 对于 secret 类型 API 的测试用例
-
-加密流程有一点复杂，因此举个例子，请将 TFV5 代码包下载，解压，使用终端切换到 `TFV5_server` 目录。
-
-确保你的 Python 环境中有 `cryptography` 库、`Flask` 库与 `requests` 库。
-
-请先启动一个 TFV5 服务端，并确认 `test2.py` 中的 `pub_path` 与 `url` 指向你要测试的服务器；默认示例使用的是本地 `7001` 端口。
-
-运行 `test2.py`，输入所求。
-
-如果在 `test2.py` 的输出看到了发出的请求体，并且看到了解密后的返回体，证明加密 API 通信成功。
-
-开发者可以通过阅读 `test2.py` 的代码来理解 secret API 请求的原理。若需要测试 TCP WebSocket，可参考 `test3.py`。
 
 ## 限流
 
 服务器对每个用户的请求进行限流，超出配置的请求数时返回 HTTP 429。
 
-旧版本限流使用 HTTP 429 并直接返回文本 `Too Many Requests`，新版本限流返回 HTTP 429，并在加密返回内包含 `{"success": false, "error": "rate_limited"}`，使用 `Retry-After` 响应头指示等待时间。
+服务端能处理请求信封时，按请求版本加密返回 `{"success": false, "error": "rate_limited"}`。V2 响应的 AAD 为 `TFHTTP2:response:429`。无法处理信封时可能直接返回文本 `Too Many Requests`。请遵循 `Retry-After` 响应头指示的等待时间。

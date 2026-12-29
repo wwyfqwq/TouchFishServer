@@ -7,6 +7,7 @@ import time
 import db
 import json
 import crypto
+from ws_envelope import WsEnvelope
 import asyncio
 import base64
 import os
@@ -661,7 +662,10 @@ class InstantConnect():
         return self._encrypt_frame(frame, websocket).decode("ascii")
 
     def _encrypt_frame(self, frame, websocket):
-        iv, content = crypto.aes_encrypt(frame, self.aes_key[websocket])
+        key = self.aes_key[websocket]
+        if isinstance(key, WsEnvelope):
+            return key.seal(frame)
+        iv, content = crypto.aes_encrypt(frame, key)
         # Both values are base64 and need no further JSON escaping.
         return b"".join((b'{"iv":"', base64.b64encode(iv), b'","content":"',
                          base64.b64encode(content), b'"}'))
@@ -1756,6 +1760,16 @@ class InstantConnect():
             "show_read": show_read,
         }
 
+    def _decode_frame(self, raw, websocket, is_plain):
+        frame = json.loads(raw)
+        if is_plain:
+            return frame
+        key = self.aes_key[websocket]
+        if isinstance(key, WsEnvelope):
+            return json.loads(key.open(frame))
+        return json.loads(crypto.aes_decrypt(
+            base64.b64decode(frame['iv']), base64.b64decode(frame['content']), key))
+
     async def handler(self, websocket: ServerConnection):
         with self._clients_lock:
             self.connected_clients[-1].add(websocket)
@@ -1788,12 +1802,24 @@ class InstantConnect():
                 with self._clients_lock:
                     self.plain_sockets.add(websocket)
                 self._inc_metric("plain_connections")
-            elif msg_type == "REQ.UPDATE_AES_KEY":
+            elif msg_type in ("REQ.UPDATE_AES_KEY", "REQ.WS_CHALLENGE"):
+                challenge = None
+                if msg_type == "REQ.WS_CHALLENGE":
+                    challenge = os.urandom(16)
+                    await websocket.send(json.dumps({
+                        "type": "WS.CHALLENGE",
+                        "challenge": base64.b64encode(challenge).decode("ascii"),
+                    }))
+                    message = json.loads(await asyncio.wait_for(websocket.recv(), timeout=5.0))
+                    if message.get("type") != "REQ.UPDATE_AES_KEY_V2":
+                        raise ValueError("Expected WS v2 key")
                 wrapped_key = base64.b64decode(message["aes_key"])
                 if len(wrapped_key) != (self.pri_key.key_size + 7) // 8:
                     raise ValueError("RSA key envelope has the wrong length")
                 aes_key = await self._auth_work(crypto.decrypt, self.pri_key, wrapped_key)
-                if len(aes_key) not in (16, 24, 32):
+                if challenge is not None:
+                    aes_key = WsEnvelope(aes_key, challenge)
+                elif len(aes_key) not in (16, 24, 32):
                     raise ValueError("Invalid AES key length")
                 self.aes_key[websocket] = aes_key
                 self._inc_metric("encrypted_connections")
@@ -1816,15 +1842,7 @@ class InstantConnect():
         expires_at = None
         try:
             raw = await asyncio.wait_for(websocket.recv(), timeout=5.0)
-            message = json.loads(raw)
-            if not is_plain:
-                message = json.loads(
-                    crypto.aes_decrypt(
-                        base64.b64decode(message["iv"]),
-                        base64.b64decode(message["content"]),
-                        self.aes_key[websocket],
-                    )
-                )
+            message = self._decode_frame(raw, websocket, is_plain)
             if not isinstance(message, dict) or message.get("type") != "AUTH.LOGIN":
                 raise ValueError(
                     "{} 而非 AUTH.LOGIN".format(
@@ -1875,16 +1893,8 @@ class InstantConnect():
             async for message in websocket:
                 if queue.closed or (expires_at is not None and time.time() >= expires_at):
                     break
+                message = self._decode_frame(message, websocket, is_plain)
                 self._touch_client_activity(websocket)
-                message = json.loads(message)
-                if not is_plain:
-                    message = json.loads(
-                        crypto.aes_decrypt(
-                            base64.b64decode(message["iv"]),
-                            base64.b64decode(message["content"]),
-                            self.aes_key[websocket],
-                        )
-                    )
                 if not isinstance(message, dict) or not isinstance(message.get("type"), str):
                     continue
                 sender_uid = self.clients_belonged[websocket]

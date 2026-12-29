@@ -11,6 +11,10 @@ import base64
 import os
 import json
 import functools
+import sqlite3
+import time
+from contextlib import closing
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from flask import make_response, request
 from json_store import restrict_private_file
@@ -41,7 +45,63 @@ def load_pub(path : str):
     
     return public_key
 
-def return_app_route(app, pri, auth_resolver=None, feature_checker=None, plaintext_checker=None):
+_HTTP_PREFIX = b'TFHTTP2:'
+_WINDOW = 300
+
+
+def _claim_request(db_path, key, timestamp):
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        now = int(time.time())
+        if abs(now - timestamp) > _WINDOW:
+            raise ValueError('Invalid envelope')
+        db.execute('CREATE TABLE IF NOT EXISTS seen (id BLOB PRIMARY KEY, expires INTEGER NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS expiry ON seen(expires)')
+        db.execute('DELETE FROM seen WHERE expires < ?', (now,))
+        inserted = db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?)',
+                              (hashlib.sha256(key).digest(), timestamp + _WINDOW))
+        if not inserted.rowcount:
+            raise ValueError('Invalid envelope')
+
+
+def open_http(data, pri, db_path):
+    if 'v' not in data:
+        key, _, content = deal_req_data(data, pri)
+        return key, content, False
+    if type(data['v']) is not int or data['v'] != 2 or type(data.get('ts')) is not int:
+        raise ValueError('Invalid envelope')
+    timestamp = data['ts']
+    wrapped = decrypt(pri, base64.b64decode(data['key'], validate=True))
+    if len(wrapped) != len(_HTTP_PREFIX) + 32 or not wrapped.startswith(_HTTP_PREFIX):
+        raise ValueError('Invalid envelope')
+    key = wrapped[len(_HTTP_PREFIX):]
+    iv = base64.b64decode(data['iv'], validate=True)
+    if len(iv) != 12 or iv[0] >= 128:
+        raise ValueError('Invalid envelope')
+    aad = f'TFHTTP2:{request.method}:{request.path}:{timestamp}'.encode()
+    ciphertext = base64.b64decode(data['content'], validate=True)
+    content = json.loads(AESGCM(key).decrypt(iv, ciphertext, aad))
+    if not isinstance(content, dict):
+        raise ValueError('Invalid envelope')
+    _claim_request(db_path, key, timestamp)
+    return key, content, True
+
+
+def seal_http(payload, key, v2, status):
+    if v2:
+        iv = bytearray(os.urandom(12))
+        iv[0] |= 128  # disjoint from client nonces
+        ciphertext = AESGCM(key).encrypt(bytes(iv), payload, f'TFHTTP2:response:{status}'.encode())
+    else:
+        iv, ciphertext = aes_encrypt(payload, key)
+    body = {'iv': base64.b64encode(iv).decode(), 'content': base64.b64encode(ciphertext).decode()}
+    if v2:
+        body['v'] = 2
+    return body
+
+
+def return_app_route(app, pri, auth_resolver=None, feature_checker=None, plaintext_checker=None,
+                     replay_db='http_replay.sqlite3'):
     """
     app 是一个 flask 对象
     这个装饰器的目的是为了重载 app.route 方法，使其默认支持加密
@@ -75,7 +135,15 @@ def return_app_route(app, pri, auth_resolver=None, feature_checker=None, plainte
                         aes_key = None
                         content = req_data
                     else:
-                        aes_key, _, content = deal_req_data(req_data, pri)
+                        try:
+                            aes_key, content, v2 = open_http(req_data, pri, replay_db)
+                        except sqlite3.Error:
+                            app.logger.error('HTTP replay store unavailable')
+                            return 'Service unavailable', 503
+                        except Exception:
+                            if isinstance(req_data, dict) and 'v' in req_data:
+                                return 'Invalid envelope', 400
+                            raise
                     del req_data
                     detailed = content.get("detail_error") is True
                     if (feature is not None and feature_checker is not None
@@ -114,10 +182,8 @@ def return_app_route(app, pri, auth_resolver=None, feature_checker=None, plainte
                         resp.mimetype = "application/json"
                         resp.headers["X-TF-Plaintext"] = "1"
                         return resp
-                    iv, ret = aes_encrypt(ret.encode("utf-8", errors="backslashreplace"), aes_key)
-                    iv = base64.b64encode(iv).decode("utf-8")
-                    ret = base64.b64encode(ret).decode("utf-8")
-                    return {"iv" : iv, "content" : ret}, ret_status
+                    payload = ret.encode("utf-8", errors="backslashreplace")
+                    return seal_http(payload, aes_key, v2, ret_status), ret_status
                 except Exception as error:
                     # Handler exceptions may include credentials or decoded user input.
                     app.logger.debug("Encrypted request failed (%s)", type(error).__name__)

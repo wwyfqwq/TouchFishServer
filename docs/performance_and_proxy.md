@@ -20,7 +20,11 @@
 
 ## 2. 可选 TLS 卸载明文模式（`transport_encryption_mode = "optional"`）
 
-默认模式下（`"transport_encryption_mode": "required"`），HTTP 强校验 RSA-2048+AES-256 信封、WebSocket 强校验 `REQ.UPDATE_AES_KEY` 握手，**任何直连或明文请求均被拒绝**。
+默认模式（`"transport_encryption_mode": "required"`）要求 secret HTTP 接口和 WebSocket 业务消息使用加密信封。注意：即使 required 模式启用，服务端仍同时兼容 V1 和 V2 加密。
+
+仅 V2 加密提供保护。协议细节见 [HTTP 信封](api/main.md#对于-secret-类型)和 [WebSocket 握手](api/notification.md#建立连接)。
+
+### 启用明文卸载
 
 当且仅当外层反向代理已终结 HTTPS/WSS TLS，且**反代 → 源站一跳为受信任隔离内网或内部 TLS 链路**时，可启用双模卸载（老加密客户端仍可同端口兼容连接）：
 

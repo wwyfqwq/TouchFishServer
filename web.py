@@ -37,7 +37,7 @@ import file
 import announcements
 import jwt_tool
 import jwt_keys
-from crypto import generate_rsa_keys, return_app_route, aes_encrypt, deal_req_data
+from crypto import generate_rsa_keys, return_app_route, open_http, seal_http
 from rate_limiter import RateLimiter, parse_limits
 from mention_utils import resolve_mentioned_uids, should_alert
 import time
@@ -324,8 +324,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         peer_ip = req.environ.get("tf.peer_ip") or req.remote_addr
         return is_plaintext_allowed(peer_ip, req.headers, cfg)
 
+    replay_db = f'res/{port_api}/http_replay.sqlite3'
     _route_api = return_app_route(
-        app, pri, resolve_auth,
+        app, pri, resolve_auth, replay_db=replay_db,
         feature_checker=lambda path: feature_gate(read_config(), *path),
         plaintext_checker=_is_http_plaintext_allowed)
 
@@ -1582,12 +1583,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         try:
             req_data = flask_request.get_json(silent=True)
-            aes_key, _, _ = deal_req_data(req_data, pri)
-            iv, ciphertext = aes_encrypt(payload.encode("utf-8"), aes_key)
-            body = json.dumps({
-                "iv": base64.b64encode(iv).decode("utf-8"),
-                "content": base64.b64encode(ciphertext).decode("utf-8"),
-            })
+            aes_key, _, v2 = open_http(req_data, pri, replay_db)
+            body = json.dumps(seal_http(payload.encode('utf-8'), aes_key, v2, 429))
             return Response(
                 body,
                 status=429,
