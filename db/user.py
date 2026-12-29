@@ -348,11 +348,15 @@ class UserDb(Db):
             return 0
         return ret[0][0]
 
-    def list_users(self, limit=None, offset : int = 0, query=None):
+    def list_users(self, limit=None, offset : int = 0, query=None, sort="time"):
         where, params = self._user_list_search_filter(query)
+        if sort == "name":
+            order = " ORDER BY username COLLATE NOCASE ASC, uid ASC"
+        else:
+            order = " ORDER BY create_time DESC, uid DESC"
         command = (
             "SELECT uid, username, email, stat, create_time, sign, introduction "
-            "FROM users " + where + " ORDER BY uid ASC"
+            "FROM users " + where + order
         )
         if limit is None:
             return self.query(command, params)

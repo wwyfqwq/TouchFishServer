@@ -2313,6 +2313,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     @api("/auth/validate", methods=["POST"])
     def validate_token(req):
+        if req.get('envelope_probe') is True and 'token' not in req:
+            return {'error': 'not_authenticated', 'envelope_version': 2}
         identity = flask_g.get("auth_identity")
         if identity is None or "auth_version" not in identity:
             return {"error": "not_authenticated"}
@@ -2825,16 +2827,20 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if raw_query is not None and not isinstance(raw_query, str):
                 return json.dumps({"success": False, "error": "invalid_request"})
             query = (raw_query or "").strip()
+            sort = req.get("sort", "time")
+            if sort not in ("time", "name"):
+                return json.dumps({"success": False, "error": "invalid_request"})
 
             total = user_cursor.count_users(query or None)
             rows = user_cursor.list_users(
-                limit=limit, offset=offset, query=query or None)
+                limit=limit, offset=offset, query=query or None, sort=sort)
 
             return json.dumps({
                 "users" : [serialize_user_summary(row) for row in rows],
                 "offset" : offset,
                 "limit" : limit,
                 "total" : total,
+                "sort" : sort,
                 "has_more" : offset + len(rows) < total
             }, ensure_ascii=False)
         except Exception:

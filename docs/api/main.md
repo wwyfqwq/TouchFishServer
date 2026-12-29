@@ -74,7 +74,15 @@ TFV5 API 分为两类：secret 和 public。
 
 **务必先获取服务器的 RSA 密钥并校对**。
 
-新客户端使用 V2；旧客户端可以继续发送不含 `v` 的 V1 信封。
+新客户端优先使用 V2，旧客户端可以继续发送不含 `v` 的 V1 信封。两种版本仍使用相同的业务认证规则。
+
+#### 客户端如何选择版本
+
+首次连接未确认版本的服务器时，客户端先用 V2 向 `POST /auth/validate` 发送加密的 `{"detail_error":true,"envelope_probe":true}`，不附带账号、密码或 token。此时收到加密的 `401 AUTH_NOT_AUTHENTICATED` 属于预期结果，能通过 V2 认证即确认服务器支持 V2。
+
+仅当探测返回 HTTP 200 和文本 `Wrong Requests!` 时，客户端才用 V1 发送第二次无凭据探测。更新后的服务端在探测响应中附带 `envelope_version: 2`；旧服返回可解密的 `401 AUTH_NOT_AUTHENTICATED` 且未声明 V2 时，客户端暂用 V1，最多缓存 10 分钟。HTTP 和 WebSocket 共用版本选择结果。
+
+客户端按服务器地址和端口持久记录已确认的 V2 支持。登录失败、超时、限流、时钟偏差或响应认证错误不会触发业务请求改用 V1 重发。旧服的 V1 连接没有 V2 的防重放保护。
 
 WebSocket 使用[独立握手和帧格式](notification.md#建立连接)。
 
