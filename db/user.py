@@ -1,6 +1,7 @@
 from __future__ import annotations
 from db.dialect import SQLiteDialect, MySQLDialect
 from db.tool import Db
+from db import badges
 from hot_cache import HotCache, default_ttl_for_dialect
 from crypto import sha256, pwd_verify
 import re
@@ -402,6 +403,7 @@ class UserDb(Db):
         self._ensure_uid_sequence()
         self.create_token_table()
         self.create_identity_table()
+        badges.create_tables(self)
 
     def _ensure_uid_sequence(self):
         """自增 uid 序列：删除用户后其 uid 不再被复用
@@ -1429,6 +1431,7 @@ class UserDb(Db):
                     return False
                 self.cursor.execute("DELETE FROM friendship WHERE user1 = ? OR user2 = ? OR adder = ?", (uid, uid, uid))
                 self.cursor.execute("DELETE FROM user_identities WHERE uid = ?", (uid,))
+                self.cursor.execute("DELETE FROM badge_grants WHERE uid = ?", (uid,))
                 self.cursor.execute("DELETE FROM users WHERE uid = ?", (uid,))
                 self.conn.commit()
                 self._invalidate_user_cache(uid)
@@ -1456,6 +1459,7 @@ class UserDb(Db):
 
                 self.cursor.execute("DELETE FROM friendship WHERE user1 = ? OR user2 = ? OR adder = ?", (uid, uid, uid))
                 self.cursor.execute("DELETE FROM user_identities WHERE uid = ?", (uid,))
+                self.cursor.execute("DELETE FROM badge_grants WHERE uid = ?", (uid,))
                 self.cursor.execute("DELETE FROM users WHERE uid = ?", (uid,))
                 self.conn.commit()
                 self._invalidate_user_cache(uid)

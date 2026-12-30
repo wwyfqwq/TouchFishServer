@@ -869,6 +869,11 @@ class InstantConnect():
         """按原样中继一条信令/消息给某用户的所有在线连接。"""
         self._broadcast_raw((uid,), message, exclude_websocket)
 
+    def push_badges_changed(self):
+        with self._clients_lock:
+            recipients = tuple(self.connected_clients)
+        self._broadcast_raw(recipients, {"type": "badges_changed"})
+
     def filter_online(self, uids) -> list:
         """返回给定 uid 集合中当前在线的子集"""
         with self._clients_lock:

@@ -48,6 +48,8 @@ ERRORS = {
     "request_message_too_long": ("VALIDATION_REQUEST_MESSAGE_TOO_LONG", "Request message is too long", 400),
     "not_found": ("RESOURCE_NOT_FOUND", "Requested resource was not found", 404),
     "user_not_found": ("RESOURCE_USER_NOT_FOUND", "User does not exist", 404),
+    "badge_not_found": ("RESOURCE_BADGE_NOT_FOUND", "Badge does not exist", 404),
+    "badge_limit": ("BADGE_LIMIT", "A server can have at most 32 badge templates", 409),
     "User not found": ("RESOURCE_USER_NOT_FOUND", "User does not exist", 404),
     "group_not_found": ("RESOURCE_GROUP_NOT_FOUND", "Group does not exist", 404),
     "unavailable": ("RESOURCE_UNAVAILABLE", "Resource is unavailable", 503),

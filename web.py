@@ -22,6 +22,7 @@ import hmac
 import ipaddress
 import re
 from db import *
+from db import badges
 from db.group import JOIN_POLICIES, MAX_GROUP_NICKNAME_LENGTH, can_edit_nickname
 from db.sticker import StickerQuotaExceeded
 from db.punishments import PUNISHMENT_KINDS
@@ -418,6 +419,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         "/forum/add_member", "/forum/remove_member",
         "/forum/change_member_role", "/forum/pin_post", "/forum/unpin_post",
         "/forum/approve_forum", "/forum/reject_forum",
+        "/auth/badges/save", "/auth/badges/delete", "/auth/badges/grant",
         # 自身信息
         "/auth/change_pwd", "/auth/change_email", "/auth/change_email_verify",
         "/auth/change_sign", "/auth/change_introduction",
@@ -1409,6 +1411,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return False
 
         user_cursor.bump_auth_version(target_uid)
+        badges_changed()
         if not run_critical_side_effect(
             "disconnect_user", lambda: instant_contact.disconnect_user(target_uid)
         ):
@@ -1438,6 +1441,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return False
 
         user_cursor.bump_auth_version(target_uid)
+        badges_changed()
         if not run_critical_side_effect(
             "disconnect_banned_user",
             lambda: instant_contact.disconnect_user(target_uid)
@@ -1471,6 +1475,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if target[4] == "banned":
             if not user_cursor.update_user_with_root_guard(target_uid, stat="user"):
                 return False
+            badges_changed()
 
         user_cursor.bump_auth_version(target_uid)
         notify_user(target_uid, "punishment.revoked", "封禁已解除",
@@ -1955,6 +1960,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 if existing_uid is None:
                     return {"error": "conflict"}
                 uid = existing_uid
+            else:
+                badges_changed(new_user=True)
         row = user_cursor.uid_query(uid)
         if not row:
             return {"error": "external_token_invalid"}
@@ -2542,6 +2549,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             user_cursor.delete_user(target_uid)
             return bool_res()[False]
         apply_default_join_targets(target_uid, cfg)
+        if initial_stat == "user":
+            badges_changed(new_user=True)
         return bool_res()[True]
 
     @api("/auth/activate", methods=["POST"])
@@ -2557,11 +2566,12 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if not register_tool.verify_email(port_api, email, activate_code, locks['activate'],
                                           uid=uid, purpose="activate"):
             return bool_res()[False]
-        activated = bool_res()[user_cursor.activate_pending(uid, email)]
+        activated = user_cursor.activate_pending(uid, email)
         if activated:
+            badges_changed()
             register_tool.consume_email_code(port_api, email, activate_code, locks['activate'],
                                              uid=uid, purpose="activate")
-        return activated
+        return bool_res()[activated]
 
     @api("/auth/resend_activation", methods=["POST"], resolve_identity=False)
     def resend_activation(req):
@@ -2653,6 +2663,47 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         except Exception:
             return bool_res()[False]
 
+    def badges_changed(*, new_user=False):
+        def push():
+            if new_user and not any("user" in b["auto_roles"] for b in badges.read_templates(user_cursor)):
+                return
+            instant_contact.push_badges_changed()
+        run_side_effect("badges_changed", push)
+
+    @api("/auth/badges/list", methods=["POST"])
+    def badge_list(req):
+        if not verify_user(req.get("uid"), req.get("password")):
+            return {"success": False, "error": "forbidden"}
+        try:
+            return badges.list_badges(user_cursor, int(req["uid"]))
+        except Exception:
+            return {"success": False, "error": "unavailable"}
+
+    def change_badge(req, action):
+        check = verify_manager if action == "grant" else verify_root
+        if check(req.get("uid"), req.get("password")) is None:
+            return {"success": False, "error": "forbidden"}
+        try:
+            badge_id = badges.change(user_cursor, int(req["uid"]), action, req)
+        except badges.BadgeError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception:
+            return {"success": False, "error": "unavailable"}
+        badges_changed()
+        return {"success": True, "id": badge_id}
+
+    @api("/auth/badges/save", methods=["POST"])
+    def badge_save(req):
+        return change_badge(req, "save")
+
+    @api("/auth/badges/delete", methods=["POST"])
+    def badge_delete(req):
+        return change_badge(req, "delete")
+
+    @api("/auth/badges/grant", methods=["POST"])
+    def badge_grant(req):
+        return change_badge(req, "grant")
+
     @api("/auth/manage/create", methods=["POST"])
     def manage_create_user(req):
         try:
@@ -2697,6 +2748,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 user_cursor.delete_user(target_uid)
                 return bool_res()[False]
             apply_default_join_targets(target_uid, cfg)
+            badges_changed()
             return bool_res()[True]
         except Exception:
             return bool_res()[False]
@@ -2738,6 +2790,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             if "password" in updates or next_auth is not None:
                 user_cursor.bump_auth_version(target_uid)
+                if next_auth is not None:
+                    badges_changed()
                 if not run_critical_side_effect(
                     "disconnect_user",
                     lambda: instant_contact.disconnect_user(target_uid)
@@ -2792,6 +2846,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if not user_cursor.delete_user_with_root_guard(target_uid):
                 return bool_res()[False]
 
+            badges_changed()
             user_cursor.delete_tokens(target_uid)
 
             if not run_critical_side_effect(
@@ -5105,6 +5160,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if _active_ban(uid) is not None:
             return
         user_cursor.change_auth(uid, "user")
+        badges_changed()
         notify_user(uid, "punishment.expired", "处罚已到期",
                     "你的封禁已到期，账号已恢复正常。")
 
