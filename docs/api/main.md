@@ -28,7 +28,7 @@
 - [jwt_keys.md](../jwt_keys.md) JWT 签名密钥、JWKS / Discovery 与外部平台接入（运维与安全）
 
 - [inventory.md](inventory.md) 按路径或推送类型查找接口
-- [compatibility.md](compatibility.md) 双端版本差异与兼容说明
+- [认证能力协商](info.md#功能开关和客户端能力) 登录和刷新协议的兼容说明
 
 ## 文档约定
 
@@ -196,7 +196,8 @@ os.urandom(32)
 
    - `token` 为短期 access token，用于业务请求与 WebSocket 鉴权；`refresh_token` 用于 `/auth/refresh` 轮换会话。
    - 若达到该用户的最大会话数（服务器配置 `jwt_max_per_user`），最早会话会被自动吊销，返回中附带 `revoked_oldest: true`。
-   - 示例中的详细模式下，凭据错误为 HTTP 401 `AUTH_FAILED`，会话满且无法替换为 HTTP 403 `AUTH_TOKEN_LIMIT_REACHED`。普通模式可能只返回时间戳加 `False`。见[错误规则](errors.md)与[登录和刷新](auth.md#登录和刷新)。
+   - 上例未协商扩展。若 `GET /info` 的 `capabilities` 数组含 `auth_errors_v2`，客户端可在 `/auth/login`、`/auth/external/login`、`/auth/refresh` 的每次请求中分别传 `"capabilities": ["auth_errors_v2"]`。成功时额外返回 `refresh_expires_at`（实际会话到期的 Unix 秒数）。该能力不依赖 HTTP 信封版本。
+   - 在详细模式下，密码凭据错误为 HTTP 401 `AUTH_FAILED`，会话满且无法替换为 HTTP 403 `AUTH_TOKEN_LIMIT_REACHED`。协商后，认证服务故障为 503 `AUTH_SERVICE_UNAVAILABLE`，不一定是凭据失效。普通模式仍可能只返回时间戳加 `False`。见[错误规则](errors.md)与[登录和刷新](auth.md#登录和刷新)。
 
 2. **请求携带 token**：所有需要认证的 secret API，请求体中携带 `token` 字段：
 

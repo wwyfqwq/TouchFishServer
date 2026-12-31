@@ -1678,8 +1678,17 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return _wellknown_response({"error": "server_error"}, status=500)
         return _wellknown_response(document)
 
+    AUTH_ERRORS_V2 = "auth_errors_v2"
+
+    def wants_auth_errors_v2(req):
+        capabilities = req.get("capabilities")
+        return isinstance(capabilities, list) and AUTH_ERRORS_V2 in capabilities
+
     @api("/auth/login", methods=["POST"], resolve_identity=False)
     def login(req):
+        auth_v2 = wants_auth_errors_v2(req)
+        if auth_v2 and (type(req.get("uid")) is not int or not isinstance(req.get("password"), str)):
+            return {"error": "invalid_request"}
         try:
             uid = req["uid"]
             pwd = req["password"]
@@ -1689,8 +1698,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             device_id = req.get("device_id")
             device_name = req.get("device_name")
             platform = req.get("platform", 0)
-            return create_session_for_user(uid, device_id, device_name, platform)
+            return create_session_for_user(uid, device_id, device_name, platform, auth_v2=auth_v2)
         except Exception:
+            if auth_v2:
+                return {"error": "auth_service_unavailable"}
             return bool_res()[False]
 
     @api("/auth/refresh", methods=["POST"])
@@ -1698,13 +1709,14 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         """
         用 refresh token 轮换会话
         """
+        auth_v2 = wants_auth_errors_v2(req)
         try:
             refresh_token = req.get("refresh_token")
             if not isinstance(refresh_token, str) or not refresh_token:
                 return {"error": "invalid_request"}
-            return refresh_with_jwt(refresh_token)
+            return refresh_with_jwt(refresh_token, auth_v2=auth_v2)
         except Exception:
-            return {"error": "auth_failed"}
+            return {"error": "auth_service_unavailable" if auth_v2 else "auth_failed"}
 
     def password_login_error(uid, pwd):
         if not user_cursor.verify_user(uid, pwd):
@@ -1722,10 +1734,12 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if row[4] == "pending":
             return "pending_activation"
         return None
-    def create_session_for_user(uid, device_id=None, device_name=None, platform=0):
+
+    def create_session_for_user(uid, device_id=None, device_name=None, platform=0, *, auth_v2):
         """
         为已通过身份校验的用户签发本地会话（access + refresh）
         """
+        issue_error = "auth_service_unavailable" if auth_v2 else "auth_failed"
         cfg = read_config()
         max_sessions = int(cfg.get("jwt_max_per_user", 5))
         access_expires = int(cfg.get("jwt_expires_seconds", 3600))
@@ -1749,7 +1763,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 oldest_sid = user_cursor.get_oldest_session(uid)
                 if not oldest_sid:
                     return {"error": "token_limit_reached"}
-                user_cursor.revoke_session(oldest_sid, uid, reason="session_limit")
+                revoked = user_cursor.revoke_session(oldest_sid, uid, reason="session_limit")
+                if auth_v2 and not revoked:
+                    return {"error": issue_error}
                 revoked_oldest_sid = oldest_sid
 
             # 签发 refresh token 并建立 session
@@ -1761,7 +1777,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 device_id=device_id, location=None
             )
         if not session_id:
-            return {"error": "auth_failed"}
+            return {"error": issue_error}
 
         if revoked_oldest_sid is not None:
             run_critical_side_effect(
@@ -1782,11 +1798,11 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             print("[ERR] 签发 JWT 失败: {}".format(error))
             # 签发失败的回滚：会话从未下发给客户端，reason 保持空（不会被任何设备读到）
             user_cursor.revoke_session(session_id, uid)
-            return {"error": "auth_failed"}
+            return {"error": issue_error}
         if not user_cursor.issue_token(payload["jti"], uid, payload["iat"], payload["exp"], ip=client_ip, ua=user_agent):
             # 同上：登记失败的回滚，没有客户端持有该会话
             user_cursor.revoke_session(session_id, uid)
-            return {"error": "auth_failed"}
+            return {"error": issue_error}
 
         result = {
             "token": token,
@@ -1795,11 +1811,28 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "refresh_expires_in": int(refresh_expires),
             "expires_at": payload["exp"],
         }
+        if auth_v2:
+            result["refresh_expires_at"] = int(session_expires)
         if revoked_oldest_sid is not None:
             result["revoked_oldest"] = True
         return result
 
-    def refresh_with_jwt(refresh_token):
+    def refresh_session_error(row, now, auth_v2):
+        invalid = "auth_refresh_invalid" if auth_v2 else "auth_failed"
+        if not row:
+            return invalid
+        expires_at, revoked_at, revoked_reason = row[4], row[6], row[11]
+        if revoked_at is not None:
+            return {
+                "session_limit": "session_replaced",
+                "device_management": "session_revoked",
+                "admin_revoke": "session_terminated",
+            }.get(revoked_reason, invalid)
+        if expires_at <= now:
+            return "auth_refresh_expired" if auth_v2 else "auth_failed"
+        return None
+
+    def refresh_with_jwt(refresh_token, *, auth_v2):
         """
         refresh token 轮换
         """
@@ -1809,21 +1842,10 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         now = time.time()
 
         row = user_cursor.get_session_by_refresh(refresh_token)
-        if not row:
-            return {"error": "auth_failed"}
-        (session_id, uid, _created, _last_seen, expires_at, _version,
-         revoked_at, _ip, _ua, _device_id, _location, revoked_reason) = row
-        if revoked_at is not None:
-            # 会话已被撤销
-            if revoked_reason == "session_limit":
-                return {"error": "session_replaced"}
-            if revoked_reason == "device_management":
-                return {"error": "session_revoked"}
-            if revoked_reason == "admin_revoke":
-                return {"error": "session_terminated"}
-            return {"error": "auth_failed"}
-        if expires_at <= now:
-            return {"error": "auth_failed"}
+        error = refresh_session_error(row, now, auth_v2)
+        if error is not None:
+            return {"error": error}
+        session_id, uid = row[:2]
         if _active_ban(uid) is not None:
             return {"error": "account_banned"}
         refresh_row = user_cursor.uid_query(uid)
@@ -1833,7 +1855,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if refresh_row and refresh_row[0][4] == "banned":
                 return {"error": "account_banned"}
         if not refresh_row:
-            return {"error": "auth_failed"}
+            return {"error": "auth_refresh_invalid" if auth_v2 else "auth_failed"}
         if refresh_row[0][4] == "pending":
             return {"error": "pending_activation"}
         auth_version = user_cursor.get_auth_version(uid)
@@ -1849,23 +1871,34 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             )
         except Exception as error:
             print("[ERR] 签发 JWT 失败: {}".format(error))
-            return {"error": "auth_failed"}
+            return {"error": "auth_service_unavailable" if auth_v2 else "auth_failed"}
         now = time.time()
+        session_expires = now + refresh_expires
         if not user_cursor.rotate_session(
-            session_id, refresh_token, new_refresh_token, now, now + refresh_expires,
+            session_id, refresh_token, new_refresh_token, now, session_expires,
             uid=uid, auth_version=auth_version, access_token=payload,
         ):
-            return {"error": "auth_failed"}
+            if not auth_v2:
+                return {"error": "auth_failed"}
+            # 并发轮换或吊销后重新判断原因；不把未确认的故障当作凭据失效。
+            current = user_cursor.get_session_by_refresh(refresh_token)
+            error = refresh_session_error(current, time.time(), auth_v2)
+            if not error and user_cursor.get_auth_version(uid) != auth_version:
+                error = "auth_refresh_invalid"
+            return {"error": error or "auth_service_unavailable"}
 
-        return {
+        result = {
             "token": token,
             "refresh_token": new_refresh_token,
             "expires_in": int(access_expires),
             "refresh_expires_in": int(refresh_expires),
             "expires_at": payload["exp"],
         }
+        if auth_v2:
+            result["refresh_expires_at"] = int(session_expires)
+        return result
 
-    def verify_external_identity(external_token):
+    def verify_external_identity(external_token, *, auth_v2=False):
         """
         验证外部签发的 JWT
         """
@@ -1874,7 +1907,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         external_issuers = read_config().get("jwt_external_issuers")
         if not isinstance(external_issuers, list) or not external_issuers:
             return None, None
-        payload = jwt_tool.verify_external_token(external_token, external_issuers)
+        payload = jwt_tool.verify_external_token(
+            external_token, external_issuers, report_key_failure=auth_v2
+        )
         if payload is None:
             return None, None
         # 只接受 TFV5 token
@@ -1908,7 +1943,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             candidate = (candidate or "ext") + "_ext"
         return candidate
 
-    def auto_create_external_user(payload, sub):
+    def auto_create_external_user(payload, sub, *, auth_v2):
         """
         外部身份自动建号（随机密码，仅能经外部平台登录）
         """
@@ -1925,13 +1960,16 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 trial = candidate[:20 - len(suffix)] + suffix
             if not user_cursor.validate_username(trial):
                 continue
-            if user_cursor.user_create(trial, secrets.token_hex(32), time.time(), email, stat="user"):
+            if user_cursor.user_create(trial, secrets.token_hex(32), time.time(), email,
+                                       stat="user", raise_on_db_error=auth_v2):
                 uid = user_cursor.username_query(trial)[0][0]
                 break
         if uid is None:
             return None
         if not ensure_notification_table(uid):
             user_cursor.delete_user(uid)
+            if auth_v2:
+                raise RuntimeError("External account initialization failed")
             return None
         apply_default_join_targets(uid)
         return uid
@@ -1941,7 +1979,16 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         """
         用外部平台 JWT 换取本地会话（access + refresh）
         """
-        payload, issuer_cfg = verify_external_identity(req.get("external_token"))
+        auth_v2 = wants_auth_errors_v2(req)
+        try:
+            return exchange_external_token(req, auth_v2)
+        except Exception:
+            if auth_v2:
+                return {"error": "auth_service_unavailable"}
+            raise
+
+    def exchange_external_token(req, auth_v2):
+        payload, issuer_cfg = verify_external_identity(req.get("external_token"), auth_v2=auth_v2)
         if payload is None:
             return {"error": "external_token_invalid"}
         iss = payload["iss"]
@@ -1950,7 +1997,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if uid is None:
             if not issuer_cfg.get("allow_auto_create", False):
                 return {"error": "external_not_linked"}
-            uid = auto_create_external_user(payload, sub)
+            uid = auto_create_external_user(payload, sub, auth_v2=auth_v2)
             if uid is None:
                 return {"error": "conflict"}
             # 建号后绑定；失败说明并发请求刚绑定同一身份，回滚本次建号
@@ -1958,19 +2005,20 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 existing_uid = user_cursor.get_identity_uid(iss, sub)
                 user_cursor.delete_user(uid)
                 if existing_uid is None:
-                    return {"error": "conflict"}
+                    return {"error": "auth_service_unavailable" if auth_v2 else "conflict"}
                 uid = existing_uid
             else:
                 badges_changed(new_user=True)
         row = user_cursor.uid_query(uid)
         if not row:
             return {"error": "external_token_invalid"}
-        if row[0][4] in _BLOCKED_STATS:
-            return {"error": "user_banned"}
-        if _content_block(uid, row[0][4]) == "account_banned":
-            return {"error": "user_banned"}
+        if auth_v2 and row[0][4] == "pending":
+            return {"error": "pending_activation"}
+        if row[0][4] in _BLOCKED_STATS or _content_block(uid, row[0][4]) == "account_banned":
+            return {"error": "account_banned" if auth_v2 else "user_banned"}
         return create_session_for_user(
-            uid, req.get("device_id"), req.get("device_name"), req.get("platform", 0)
+            uid, req.get("device_id"), req.get("device_name"), req.get("platform", 0),
+            auth_v2=auth_v2,
         )
 
     @api("/auth/external/bind", methods=["POST"])
@@ -3572,7 +3620,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
     @app.route("/info")
     def info():
-        return serialize_server_settings(read_config())
+        settings = serialize_server_settings(read_config())
+        settings["capabilities"] = [AUTH_ERRORS_V2]
+        return settings
 
 
     @api("/auth/platform/bind", methods=["POST"])

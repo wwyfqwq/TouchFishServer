@@ -183,18 +183,19 @@ def verify_local_token(secret, token, key_store=None, allowed_algorithms=None):
     return None
 
 
-def verify_external_token(token, external_issuers):
+def verify_external_token(token, external_issuers, *, report_key_failure=False):
     """按配置的外部 issuer 验签第三方签发的 token。
 
     支持：
-    - public_key_jwk：单把静态 JWK；
-    - jwks：静态 JWKS 文档；
-    - public_key_pem / public_key：静态 PEM（字符串或路径）；
-    - jwks_uri：远程 JWKS（带缓存、kid 轮换刷新、stale 降级）；
-    - discovery / discovery_url：从 OIDC discovery 解析 jwks_uri。
+    - public_key_jwk：单静态 JWK
+    - jwks：静态 JWKS
+    - public_key_pem / public_key：静态 PEM（字符串或路径）
+    - jwks_uri：远程 JWKS
+    - discovery / discovery_url：从 OIDC discovery 解析 jwks_uri
 
-    只接受非对称算法；iss 由配置与 token 共同约束，aud/exp/nbf/leeway/required_claims
-    由每个 issuer 条目控制。
+    只接受非对称算法
+    iss 由配置与 token 共同约束
+    aud/exp/nbf/leeway/required_claims 由每个 issuer 条目控制
     """
     if not isinstance(token, str) or not token or token.count(".") != 2:
         return None
@@ -217,6 +218,7 @@ def verify_external_token(token, external_issuers):
     if not isinstance(issuer, str) or not issuer:
         return None
 
+    key_failure = False
     for issuer_cfg in external_issuers:
         if not isinstance(issuer_cfg, dict) or issuer_cfg.get("iss") != issuer:
             continue
@@ -239,7 +241,11 @@ def verify_external_token(token, external_issuers):
             if not matched and kid:
                 # 兼容 JWKS 中不带 kid 的密钥（静态单钥 pin 也走这里）。
                 matched = _match_external_keys(keys, algorithm, None)
+            # 找不到匹配的 kid 与签发方没有任何可用公钥不同
+            if not keys:
+                key_failure = True
         except Exception:
+            key_failure = True
             continue
         for public_key in matched:
             payload = _decode_with_key(
@@ -253,6 +259,8 @@ def verify_external_token(token, external_issuers):
             )
             if payload is not None:
                 return payload
+    if report_key_failure and key_failure:
+        raise RuntimeError("External issuer keys unavailable")
     return None
 
 

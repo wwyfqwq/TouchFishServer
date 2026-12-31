@@ -10,6 +10,7 @@
 
 ```json
 {
+    "capabilities" : ["auth_errors_v2"],
     "captcha" : <is_captcha>,
     "captcha_provider" : <captcha_provider>,
     "captcha_site_key" : <captcha_site_key>,
@@ -176,5 +177,11 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 
 这表示服务端允许[上传头像](avatar.md)，解码后的上限为 1 MiB。你仍然需要是群管理员才能修改群头像。
 
-再比如[同步消息](message.md#断线恢复示例)时用到的 `capabilities`，是**客户端在每次查询时**告诉服务端自己能处理哪些数据，不能当成 `/info` 中的开关，更不会让服务器为这条 WebSocket 连接订阅新的推送。
+`GET /info` 的 `capabilities` 是服务端支持的可选协议列表，与 `features` 的功能开关分开。含 `auth_errors_v2` 时，客户端可在密码登录、外部登录和刷新请求的 `capabilities` 数组中逐次声明同名能力，以获取 `refresh_expires_at` 和细分错误。
+
+仅发现能力不会改变响应，读取错误还须传 `detail_error: true`。详见[登录和刷新](auth.md#登录和刷新)。
+
+旧服按原协议处理。换服时重新获取。
+
+无需声明[消息同步](message.md#断线恢复示例)的 `event_stream_v1`，也不会为 WebSocket 订阅新事件。
 

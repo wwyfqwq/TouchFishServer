@@ -9,6 +9,16 @@
 
 ## 登录和刷新
 
+**`auth_errors_v2`**：请见查看 [GET /info](info.md#功能开关和客户端能力) 的 `capabilities`。
+
+支持时，在 `/auth/login`、`/auth/external/login` 和 `/auth/refresh` 的每次请求中分别传 `"capabilities": ["auth_errors_v2"]`。不存在或非数组或不含该字符串均沿用原协议。
+
+`detail_error: true` 独立控制是否返回详细错误码和对应 HTTP 状态，建议一同传入。只传 `detail_error` 不会启用。
+
+下列登录、刷新模板展示已协商的请求。未协商时成功体没有 `refresh_expires_at`，原字段和错误行为保持不变。
+
+查询失败，不要据此退出登录或重放请求。
+
 - `^ POST /auth/login` 使用 UID 与密码换取会话令牌（access token + refresh token）
 
 > **注意**：当前不再接受 `UID+PWD` 或旧 JWT，若客户端需连接 v5.5.3，请在登录请求中保留 `"jwt": true`。
@@ -19,6 +29,8 @@
 {
     "uid" : <uid>,
     "password" : <password>,
+    "capabilities" : ["auth_errors_v2"],
+    "detail_error" : true,
     "device_id" : <optional device id>,
     "device_name" : <optional device name>,
     "platform" : <optional platform int, default 0>
@@ -33,7 +45,8 @@
     "refresh_token": <refresh_token>,
     "expires_in": <access_seconds>,
     "refresh_expires_in": <refresh_seconds>,
-    "expires_at": <ts>
+    "expires_at": <ts>,
+    "refresh_expires_at": <refresh_expires_at>
 }
 ```
 
@@ -50,8 +63,10 @@
 | 达到会话数上限且无法替换旧会话 | 403 | `AUTH_TOKEN_LIMIT_REACHED` |
 | 账号被封禁 | 403 | `account_banned` |
 | 账号未激活 | 403 | `pending_activation` |
+| 已协商：`uid` 非整数或 `password` 非字符串 | 400 | `VALIDATION_INVALID_REQUEST` |
+| 已协商：会话创建、签发、登记等内部故障 | 503 | `AUTH_SERVICE_UNAVAILABLE` |
 
-`AUTH_FAILED` 并不能唯一确定为密码错误。当前创建会话、签发或登记令牌失败时也可能收到它。处理函数捕获异常后还可能直接返回时间戳加 `False`。
+未协商时，创建会话、签发或登记令牌失败也可能返回 `AUTH_FAILED`，处理异常可能直接返回时间戳加 `False`，不一定是密码错误。
 
 `revoked_oldest` 指的是先前的会话，不是这次拿到的 `token`。本次没有替换旧会话时，返回体不带这个字段。`expires_in` 和 `refresh_expires_in` 的单位都是秒，`expires_at` 是访问令牌到期时的 Unix 时间戳。
 
@@ -63,24 +78,23 @@
 
 ```json
 {
-    "refresh_token": <refresh_token>
+    "refresh_token": <refresh_token>,
+    "capabilities": ["auth_errors_v2"],
+    "detail_error": true
 }
 ```
 
-成功时返回与登录相同的五个令牌及时间字段。请将新 `token` 和 `refresh_token` 一起保存，旧的刷新令牌立即失效。`refresh_expires_in` 从本次签发或轮换时算起，不能直接加到 `expires_at` 上。可按 `expires_at - expires_in + refresh_expires_in` 估算刷新令牌到期时间，以服务端实际会话为准。
+成功时返回与登录相同的令牌及时间字段。请将新 `token` 和 `refresh_token` 一起保存，旧的刷新令牌立即失效。三个接口协商后返回的 `refresh_expires_at` 均取自本次创建或轮换写入的会话到期时间，单位为 Unix 秒（整数）。旧协议仅在字段齐全时按 `expires_at - expires_in + refresh_expires_in` 估算，不能将刷新时长直接加到访问令牌到期时间上。
 
 刷新令牌缺失、不是字符串或为空时，详细模式返回 HTTP 400 `VALIDATION_INVALID_REQUEST`。账号已完全封禁或待激活时可能返回 HTTP 403 `account_banned` 或 `pending_activation`。
 
-例如，刷新令牌无效或已过期，且请求带有 `detail_error: true`，HTTP 401 的返回体为：
+| 刷新结果（详细模式） | 已协商 `auth_errors_v2` | 未协商 |
+| --- | --- | --- |
+| 找到会话且已到期 | 401 `AUTH_REFRESH_EXPIRED` | 401 `AUTH_FAILED` |
+| 刷新令牌无效、已轮换，或会话无明确原因地失效 | 401 `AUTH_REFRESH_INVALID` | 401 `AUTH_FAILED` |
+| 服务或存储异常、签发失败、无法确认轮换失败原因 | 503 `AUTH_SERVICE_UNAVAILABLE` | 401 `AUTH_FAILED` |
 
-```json
-{
-    "error" : "AUTH_FAILED",
-    "error_message" : "Authentication failed"
-}
-```
-
-当前签发或轮换失败、刷新处理异常也可能返回 `AUTH_FAILED`。若该会话已被吊销，服务端可按已记录的原因返回以下错误（详细模式 HTTP 401，普通模式 HTTP 200 和时间戳加 `False`）：
+明确过期或无效时需要重新验证；503 不表示会话已失效，保留凭据。如果请求结果不确定，不要盲目重放刷新。已记录的撤销原因在两种协议中均按下表返回（详细模式 HTTP 401，普通模式 HTTP 200 和时间戳加 `False`）：
 
 | 吊销原因 | 业务层原值 | 详细模式下收到的 `error` |
 | --- | --- | --- |
@@ -1144,7 +1158,9 @@
 
 ```json
 {
-    "external_token": "<外部签发的 JWT>",
+    "external_token": <external_token>,
+    "capabilities": ["auth_errors_v2"],
+    "detail_error": true,
     "device_id": "<可选，设备标识>",
     "device_name": "<可选，设备名称>",
     "platform": "<可选，平台编号>"
@@ -1153,7 +1169,7 @@
 
 `device_id` / `device_name` / `platform` 语义与 `jwt:true` 的 `/auth/login` 相同。
 
-成功返回与 `/auth/login`（`jwt:true`）相同：
+成功返回与[密码登录](#登录和刷新)相同，`refresh_expires_at` 仅在本次请求协商后出现：
 
 ```json
 {
@@ -1161,7 +1177,8 @@
     "refresh_token": <refresh_token>,
     "expires_in": <access_seconds>,
     "refresh_expires_in": <refresh_seconds>,
-    "expires_at": <ts>
+    "expires_at": <ts>,
+    "refresh_expires_at": <refresh_expires_at>
 }
 ```
 
@@ -1171,10 +1188,12 @@
 | --- | --- | --- |
 | 401 | `EXTERNAL_TOKEN_INVALID` | 外部 token 缺失、验签失败、过期、`iss` 未配置或找不到已绑定的用户 |
 | 403 | `EXTERNAL_NOT_LINKED` | 身份有效但未绑定本地账号，且该 issuer 未开启 `allow_auto_create`（应先用 `/auth/external/bind` 绑定） |
-| 403 | `RESOURCE_USER_BANNED` | 所绑定账号已被封禁或尚未激活，封装前为 `user_banned`，不要套用密码登录的错误码 |
+| 403 | `RESOURCE_USER_BANNED` | 未协商：所绑定账号已被封禁或尚未激活 |
+| 403 | `account_banned` / `pending_activation` | 已协商：所绑定账号被封禁 / 尚未激活 |
 | 409 | `CONFLICT` | 自动建号或绑定冲突 |
 | 403 | `AUTH_TOKEN_LIMIT_REACHED` | 达到 `jwt_max_per_user` 上限且无法自动替换旧会话 |
-| 401 | `AUTH_FAILED` | 本地会话签发失败 |
+| 401 | `AUTH_FAILED` | 未协商：本地会话签发失败 |
+| 503 | `AUTH_SERVICE_UNAVAILABLE` | 已协商：匹配的签发方无可用验签密钥、本地会话签发失败或其他内部故障 |
 
 > **注意**：外部 token 必须放在 `external_token` 字段中，**不能放在 `token` 字段**——`token` 字段会被当成本地认证信息处理。
 

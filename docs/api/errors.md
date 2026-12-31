@@ -35,7 +35,16 @@
 }
 ```
 
-账号尚未激活时，同样返回 HTTP 403，`error` 为 `pending_activation`。`account_banned`、`pending_activation`、`account_readonly` 与 `account_muted` 均保持小写。外部登录的 `user_banned` 则会转换为 `RESOURCE_USER_BANNED`（403）。
+账号尚未激活时，同样返回 HTTP 403，`error` 为 `pending_activation`。`account_banned`、`pending_activation`、`account_readonly` 与 `account_muted` 均保持小写。外部登录未协商时，`user_banned` 转换为 `RESOURCE_USER_BANNED`（403）；协商后使用 `account_banned` 或 `pending_activation`。
+
+[认证扩展](auth.md#登录和刷新)只用于密码登录、外部登录及刷新。请求的 `capabilities` 含 `auth_errors_v2` 时：
+
+内部故障使用 `auth_service_unavailable`，刷新过期、无效分别使用 `auth_refresh_expired`、`auth_refresh_invalid`。
+
+下表中的详细码与 HTTP 状态还需 `detail_error: true`，普通模式仍返回 HTTP 200 和 `<timestamp>False`。
+
+
+503 不表示凭据失效。
 
 ### 普通模式与详细模式对照
 
@@ -86,6 +95,9 @@
 | `BADGE_LIMIT` | A server can have at most 32 badge templates | 409 |
 | `AUTH_CANNOT_REVOKE_CURRENT` | Cannot revoke the current session token | 400 |
 | `AUTH_FAILED` | Authentication failed | 401 |
+| `AUTH_SERVICE_UNAVAILABLE` | Authentication service is unavailable | 503 |
+| `AUTH_REFRESH_EXPIRED` | Refresh token has expired | 401 |
+| `AUTH_REFRESH_INVALID` | Refresh token is invalid | 401 |
 | `AUTH_INVALID_PASSWORD` | Password is incorrect | 401 |
 | `AUTH_NOT_AUTHENTICATED` | Authentication required | 401 |
 | `AUTH_TOKEN_EXPIRED` | Token has expired | 401 |

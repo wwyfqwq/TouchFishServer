@@ -43,10 +43,10 @@
 |`POST /auth/devices/update_label`|—|`device_id`, `label`|[账号](auth.md#会话和设备)|A|
 |`POST /auth/external/bind`|—|`external_token`|[账号](auth.md#post-authexternalbind-绑定外部身份)|A|
 |`POST /auth/external/list`|—|—|[账号](auth.md#post-authexternallist-查询已绑定身份)|A|
-|`POST /auth/external/login`|—|`external_token`, `device_id`, `device_name`, `platform`|[账号](auth.md#post-authexternallogin-外部登录)|A|
+|`POST /auth/external/login`|—|`external_token`, `device_id`, `device_name`, `platform`, `capabilities`|[账号](auth.md#post-authexternallogin-外部登录)|A|
 |`POST /auth/external/unbind`|—|`iss`|[账号](auth.md#post-authexternalunbind-解绑外部身份)|A|
 |`POST /auth/forgot_password`|—|`email`|[账号](auth.md#找回密码)|A|
-|`POST /auth/login`|—|`uid`\*, `password`\*, `device_id`, `device_name`, `platform`|[账号](auth.md#登录和刷新)|A|
+|`POST /auth/login`|—|`uid`\*, `password`\*, `device_id`, `device_name`, `platform`, `capabilities`|[账号](auth.md#登录和刷新)|A|
 |`POST /auth/logout`|—|—|[账号](auth.md#会话和设备)|A|
 |`POST /auth/manage/ban`|—|`change_uid`\*|[账号](auth.md#管理接口)|A|
 |`POST /auth/manage/create`|—|`username`\*, `target_password`\*, `new_auth`, `email`\*, `sign`\*, `introduction`\*|[账号](auth.md#管理接口)|A|
@@ -61,7 +61,7 @@
 |`GET /auth/platform/status`|—|—|[账号](auth.md#get-authplatformstatus)|A|
 |`POST /auth/platform/unbind`|—|`iss`, `sub`|[账号](auth.md#post-authplatformunbind)|A|
 |`POST /auth/query_self`|—|—|[账号](auth.md#查询用户)|A|
-|`POST /auth/refresh`|—|`refresh_token`|[账号](auth.md#登录和刷新)|A|
+|`POST /auth/refresh`|—|`refresh_token`, `capabilities`|[账号](auth.md#登录和刷新)|A|
 |`POST /auth/register`|—|`username`, `captcha_token`, `captcha_stamp`, `captcha_code`, `email`\*|[账号](auth.md#找回密码)|A|
 |`POST /auth/resend_activation`|—|—|[账号](auth.md#找回密码)|A|
 |`POST /auth/reset_password`|—|`email`, `activate_code`, `new_pwd`|[账号](auth.md#找回密码)|A|

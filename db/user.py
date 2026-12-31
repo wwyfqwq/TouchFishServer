@@ -89,10 +89,12 @@ class UserDb(Db):
 
         return False
 
-    def user_create(self, username, password, create_time, email=None, stat='user', *, only_if_empty=False):
+    def user_create(self, username, password, create_time, email=None, stat='user', *,
+                    only_if_empty=False, raise_on_db_error=False):
         """
         创建新的用户
-        需注意用户名、邮箱不能重复，且长度不超过 20，不少于 4
+        用户名、邮箱不能重复
+        且长度不超过 20，不少于 4
         
         :param username: 用户名
         :param password: 密码
@@ -159,6 +161,8 @@ class UserDb(Db):
 
                 return self._execute_with_retry(operation)
         except Exception as e:
+            if raise_on_db_error:
+                raise
             print(e)
             return False
 
@@ -626,11 +630,8 @@ class UserDb(Db):
                 self.conn.commit()
                 return rotated
 
-        try:
-            return self._execute_with_retry(operation)
-        except Exception as e:
-            print(e)
-            return False
+        # False 只表示轮换条件已变化
+        return self._execute_with_retry(operation)
 
     def revoke_session(self, session_id, uid=None, now=None, reason=None):
         """吊销单个会话"""
