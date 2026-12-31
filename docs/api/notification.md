@@ -334,13 +334,16 @@ WebSocket 信封版本与通知数据版本相互独立。新版客户端在握�
 ```json
 {
     "type" : "AUTH.LOGIN",
-    "token" : <access_token>
+    "token" : <access_token>,
+    "capabilities" : ["profile_events_v1"]
 }
 ```
 
 > 旧的 `uid` + `password` 握手已移除，WebSocket 仅接受 `token`。
 
-access token 过期时，先按[登录和刷新](auth.md#登录和刷新)通过 HTTP 续期，成功后用新 token 建立新连接。明确撤销或账号受限时按对应原因处理，不要无限重连。每次重连都要重新握手，接着分别补查消息和持久通知。可参考[重连说明](compatibility.md#手动复核)。
+access token 过期时，先按[登录和刷新](auth.md#登录和刷新)通过 HTTP 续期，成功后用新 token 建立新连接。明确撤销或账号受限时按对应原因处理，不要无限重连。每次重连都要重新握手，接着分别补查消息和持久通知。
+
+`capabilities` 可省略。仅在 `/info` 声明支持且需要接收[资料变更提示](#资料变更提示)时加入 `profile_events_v1`。该声明只绑定当前连接，重连需要重新声明，同账号的其他连接不会自动开通。无需另发订阅帧，登录成功的 ACK 不变。
 
 登录成功后，服务器按当前 WS 帧格式返回：
 
@@ -582,6 +585,32 @@ TFV5 在 WebSocket 中支持发送文本和文件消息，可带引用。
 ```
 
 `progress` 仅当请求携带且合法时才会出现在广播负载中（`uploading` 时为 `0 ~ 1` 浮点数，否则为 `null`）。
+
+### 资料变更提示
+
+仅向登录时声明 `profile_events_v1` 的相关在线连接推送。以下是 WS 业务帧结构，不包含新的图片或资料内容：
+
+```
+{
+    "type" : "USER.PROFILE_UPDATED",
+    "data" : {
+        "type" : "user",
+        "id" : <uid>,
+        "avatar_version" : <avatar_version>,
+        "profile_version" : <profile_version>,
+        "changed_fields" : [<field>]
+    }
+}
+```
+
+| 外层 type | data.type 与 id | 接收范围 | changed_fields 中的字段 |
+|---|---|---|---|
+| `USER.PROFILE_UPDATED` | `user`、`<uid>` | 本人、好友、共同群或论坛的成员 | `avatar`、`username`、`personal_sign`、`introduction` |
+| `GROUP.PROFILE_UPDATED` | `group`、`<gid>` | 本群成员 | `avatar`、`name`、`introduction` |
+| `FORUM.PROFILE_UPDATED` | `forum`、`<fid>` | 本论坛成员和创建者 | `avatar`、`name`、`introduction` |
+| `ASSET.UPDATED` | `default`、`user` / `group` / `forum`，或 `logo`、`logo` | 已声明能力的在线连接，每个全站资产发一条，不逐个实体广播 | `avatar` |
+
+`changed_fields` 表示应重新核对的字段，可能有多项。收到提示后合并同一对象的请求，按需拉取[资料快照](avatar.md#资料快照)，忽略重复和较旧版本。默认图变动只影响对应类型中 `uses_default` 为真的对象。以上帧不写入通知或消息表，不改变未读数、没有单独 ACK，断线后不会逐条补发。先完成 WS 登录再对账可见对象，快照返回前若有新提示，以较新版本为准。
 
 ### 哪些推送可以补回来？
 

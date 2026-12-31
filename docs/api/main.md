@@ -12,7 +12,7 @@
 
 ## 文档目录
 
-- [avatar.md](avatar.md) 用户、群聊、论坛头像和服务器标志相关 API
+- [avatar.md](avatar.md) 用户、群聊、论坛头像和服务器标志，以及[批量资料快照](avatar.md#资料快照)和[资料变更提示](notification.md#资料变更提示)
 - [operations.md](operations.md) 公告、工单和处罚相关 API
 - [auth.md](auth.md) 账号相关 API
 - [forum.md](forum.md) 论坛相关 API

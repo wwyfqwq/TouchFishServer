@@ -32,6 +32,7 @@ from db.user import (
     USERS_COL_SHOW_ONLINE_STATUS,
 )
 import avatar
+import profile_sync
 import notification_locks
 import file
 
@@ -669,14 +670,18 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             print("[WARN] 副作用失败({}): {}".format(action, e))
             return None
 
-    def run_critical_side_effect(action : str, callback) -> bool:
-        """安全关键副作用：失败必须让调用方感知，不能静默吞掉。
+    profiles = profile_sync.ProfileSync(
+        port_api, user_cursor, group_cursor, forum_cursor, instant_contact)
 
-        用于「吊销会话 / 封禁 / 删除账号」这类必须断开 WebSocket 的场景：
-        断连失败时若仍返回 success，调用方（前端）会认为操作已完成，
-        而被封禁/吊销的用户其实还能通过已建立的 WS 长连接继续收发消息
-        （WS 不会重新校验 auth_version）。
-        返回 False 表示副作用失败，调用方应把失败如实回传给客户端。
+    def profile_changed(kind, ident, *fields):
+        # 原写入已提交
+        if fields:
+            run_side_effect('profile/' + kind, lambda: profiles.changed(kind, ident, fields))
+
+    def run_critical_side_effect(action : str, callback) -> bool:
+        """
+        安全关键
+        失败必须让调用方感知
         """
         try:
             result = callback()
@@ -2835,6 +2840,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
 
             if not user_cursor.update_user_with_root_guard(target_uid, **updates):
                 return bool_res()[False]
+            profile_changed('user', target_uid, *(
+                'personal_sign' if field == 'sign' else field
+                for field in ('username', 'sign', 'introduction') if field in updates))
 
             if "password" in updates or next_auth is not None:
                 user_cursor.bump_auth_version(target_uid)
@@ -2960,6 +2968,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if max_sign > 0 and len(str(new_sign)) > max_sign:
             return bool_res()[False]
         user_cursor.change_sign(uid, new_sign)
+        profile_changed('user', uid, 'personal_sign')
         return bool_res()[True]
     
     @api("/auth/change_introduction", methods=["POST"])
@@ -2974,6 +2983,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if max_intro > 0 and len(str(new_intro)) > max_intro:
             return bool_res()[False]
         user_cursor.change_introduction(uid, new_intro)
+        profile_changed('user', uid, 'introduction')
         return bool_res()[True]
 
     @api("/auth/change_public_email", methods=["POST"])
@@ -3621,8 +3631,23 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     @app.route("/info")
     def info():
         settings = serialize_server_settings(read_config())
-        settings["capabilities"] = [AUTH_ERRORS_V2]
+        settings["capabilities"] = [AUTH_ERRORS_V2, profile_sync.VERSIONS, profile_sync.EVENTS]
         return settings
+
+    @api('/profile/snapshot', methods=['POST'])
+    def profile_snapshot(req):
+        identity = flask_g.get('auth_identity')
+        if identity is None:
+            return {'error': 'not_authenticated'}
+        if identity['stat'] in _BLOCKED_STATS:
+            return {'error': 'forbidden'}
+        keys = profile_sync.requested_keys(req)
+        if keys is None:
+            return {'error': 'invalid_request'}
+        items = run_side_effect('profile/snapshot', lambda: profiles.snapshot(keys))
+        if items is None:
+            return {'error': 'unavailable'}
+        return {'items': items}
 
 
     @api("/auth/platform/bind", methods=["POST"])
@@ -4075,6 +4100,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             if not approved:
                 return bool_res()[False]
             fchosen, entry_type, fid = approved
+        if entry_type == 'edit':
+            profile_changed('forum', fid, 'name', 'introduction')
         action_text = "编辑" if entry_type == "edit" else "创建"
         notify_user(fchosen["creater"], "forum.approved", "论坛已通过审核", "你{}的论坛 {} 已通过审核。".format(action_text, fchosen["forumname"]), sender=uid, meta={"fid" : fid, "forum_name" : fchosen["forumname"]})
         return bool_res()[True]
@@ -5364,6 +5391,33 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     def get_logo():
         return send_file(avatar.get_default_avatar(port_api, "logo"))
     
+    def save_avatar(req, kind, ident):
+        # 只有显式协商清除操作才删除
+        caps = req.get('capabilities')
+        reset = (isinstance(caps, list) and profile_sync.VERSIONS in caps
+                 and req.get('reset_to_default') is True)
+        pic_b64 = req.get('pic')
+        if reset:
+            if pic_b64 != '' or type(ident) is not int or ident < 0:
+                return bool_res()[False]
+        elif not validate_avatar_upload(pic_b64, read_config()):
+            return bool_res()[False]
+        try:
+            if reset:
+                avatar.clean_avatar(port_api, ident, kind)
+            else:
+                avatar.upload_avatar(port_api, ident, pic_b64, kind)
+        except Exception:
+            return bool_res()[False]
+        profile_changed(kind, ident, 'avatar')
+        return bool_res()[True]
+
+    def save_default_asset(asset_type, pic_b64):
+        saved = avatar.upload_default_avatar(port_api, pic_b64, asset_type)
+        if saved:
+            profile_changed('logo' if asset_type == 'logo' else 'default', asset_type, 'avatar')
+        return bool_res()[saved]
+
     @api("/avatar/upload_forum_avatar", methods=['POST'], feature=("files", "avatar"))
     def upload_forum_avatar(req):
         uid = req["uid"]
@@ -5371,7 +5425,6 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         if not verify_user(uid, password):
             return bool_res()[False]
         fid = req["fid"]
-        pic_b64 = req["pic"]
         user_row = get_user_row(uid)
         if user_row is None:
             return bool_res()[False]
@@ -5379,15 +5432,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         forum_info = query_forum(fid)
         if not forum_info:
             return bool_res()[False]
-        if not validate_avatar_upload(pic_b64, read_config()):
-            return bool_res()[False]
         creater = forum_info[0][2]
         if uid == creater or user_stat in ['admin', 'root']:
-            try:
-                avatar.upload_avatar(port_api, fid, pic_b64, 'forum')
-            except Exception:
-                return bool_res()[False]
-            return bool_res()[True]
+            return save_avatar(req, 'forum', fid)
         return bool_res()[False]
         
     @api("/avatar/upload_user_avatar", methods=['POST'], feature=("files", "avatar"))
@@ -5396,32 +5443,18 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         password = req["password"]
         if not verify_user(uid, password):
             return bool_res()[False]
-        pic_b64 = req["pic"]
-        if not validate_avatar_upload(pic_b64, read_config()):
-            return bool_res()[False]
-        try:
-            avatar.upload_avatar(port_api, uid, pic_b64, 'user')
-        except Exception:
-            return bool_res()[False]
-        return bool_res()[True]
+        return save_avatar(req, 'user', uid)
     
     @api('/avatar/upload_group_avatar', methods=['POST'], feature=("files", "avatar"))
     def upload_group_avatar(req):
         uid = req["uid"]
         password = req["password"]
         gid = req["gid"]
-        pic_b64 = req["pic"]
         if not verify_user(uid, password):
             return bool_res()[False]
         if not group_cursor.is_admin(gid, uid):
             return bool_res()[False]
-        if not validate_avatar_upload(pic_b64, read_config()):
-            return bool_res()[False]
-        try:
-            avatar.upload_avatar(port_api, gid, pic_b64, 'group')
-        except Exception:
-            return bool_res()[False]
-        return bool_res()[True]
+        return save_avatar(req, 'group', gid)
 
     @api('/avatar/upload_default_avatar', methods=['POST'], feature=("files", "avatar"))
     def upload_default_avatar(req):
@@ -5435,7 +5468,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         if not validate_avatar_upload(pic_b64, read_config()):
             return bool_res()[False]
-        return bool_res()[avatar.upload_default_avatar(port_api, pic_b64, asset_type)]
+        return save_default_asset(asset_type, pic_b64)
     
     @api('/avatar/upload_logo', methods=['POST'], feature=("files", "avatar"))
     def upload_logo(req):
@@ -5452,7 +5485,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             return bool_res()[False]
         if not validate_avatar_upload(pic_b64, read_config()):
             return bool_res()[False]
-        return bool_res()[avatar.upload_default_avatar(port_api, pic_b64, "logo")]
+        return save_default_asset('logo', pic_b64)
         
     @api('/file/upload_file', methods=['POST'], feature=("files", "upload"))
     def upload_file(req):
@@ -6686,7 +6719,12 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                 return bool_res()[False]
         if not updates:
             return bool_res()[False]
-        return bool_res()[group_cursor.update_settings(gid, **updates)]
+        saved = group_cursor.update_settings(gid, **updates)
+        if saved:
+            profile_changed('group', gid, *(
+                'name' if field == 'groupname' else field
+                for field in ('groupname', 'introduction') if field in updates))
+        return bool_res()[saved]
 
     @api("/group/pin_message", methods=['POST'], feature=("chat", "group_manage"))
     def pin_message(req):

@@ -47,6 +47,8 @@
 
 ---
 
+**恢复默认图**：服务端声明 `profile_versions_v1` 后，用户、群、论坛的三个上传接口还支持在原请求中同时传入 `"capabilities": ["profile_versions_v1"]`、`"reset_to_default": true` 和 `"pic": ""`。群和论坛仍需传整数 `<gid>` 或 `<fid>`，权限与上传完全相同。成功后清除该对象的自定义图，头像 URL 不变，返回 `<timestamp>True` 并按同一规则更新版本和推送。未协商的空图片仍然失败。此操作不修改服务器默认图或 Logo。
+
 - `^ POST /avatar/upload_user_avatar` 修改自己的头像。
 
 请求体：
@@ -132,4 +134,55 @@
 
 > 即使加了 `detail_error: true`，原本由上传接口直接返回的 `False` 也不会变为错误对象。认证失败、功能关闭和限流等情况见[错误文档](errors.md)。
 >
-> 上传中途断开时，先重新获取图片再决定是否再次提交。当前没有专门的头像变更推送，其他设备需重新获取图片。
+> 上传中途断开时，先重新获取图片再决定是否再次提交。原上传接口、返回值、取图路径均不变。> 已声明能力的相关在线设备也能收到[资料变更提示](notification.md#资料变更提示)。（注：和上传者版本无关）
+
+## 资料快照
+
+`^ POST /profile/snapshot` 
+
+只读 secret 接口。须登录且账号可用，不要求具备头像上传权限。[GET /info](info.md#功能开关和客户端能力) 确认支持 `profile_versions_v1` 才可，每次查询都要声明。
+
+```
+{
+    "token" : <access_token>,
+    "capabilities" : ["profile_versions_v1"],
+    "items" : [
+        {"type" : "user", "id" : <uid>},
+        {"type" : "group", "id" : <gid>},
+        {"type" : "forum", "id" : <fid>},
+        {"type" : "default", "id" : <typ>},
+        {"type" : "logo", "id" : "logo"}
+    ]
+}
+```
+
+`items` 可混合类型，每批 1 到 100 项。
+
+前三类编号是非负整数（包括 `0`），不能用字符串、布尔值或带前缀的 Room ID。
+
+`default` 的 `<typ>` 只接受 `user`、`group`、`forum` 字符串。
+
+Logo 只用 `logo` 类型。按 `(type, id)` 去重，保留首次出现的顺序，不存在的实体不返回。按标识合并，不能按数组位置配对。
+
+返回体（以用户项为例）：
+
+```
+{
+    "items" : [{
+        "type" : "user",
+        "id" : <uid>,
+        "avatar_version" : <avatar_version>,
+        "profile_version" : <profile_version>,
+        "uses_default" : <uses_default>,
+        "uid" : <uid>,
+        "username" : <username>,
+        "personal_sign" : <personal_sign>,
+        "introduction" : <introduction>
+    }]
+}
+```
+
+- 前五项为公共字段。`profile_version` 与 `avatar_version` 均为递增的整数版本标识，不是时间戳，不保证连续。仅改签名等文字资料时头像版本不变。客户端可在原取图路径后加 `?v=<avatar_version>`，不必清空所有图片缓存。
+- `uses_default` 是布尔值。实体没有自定义图片时为 `true`，此时 `avatar_version` 已计入默认图的版本。更换默认图不会改变自定义头像的版本。`default` 和 `logo` 本身为 `false`。
+- 用户只返回上述公开字段，查询本人也不附带邮箱、隐私选项等私有信息。群、论坛分别附带 `gid`、`fid`，名称统一为 `name`，另有 `introduction`；签名、简介可能为 `null`。与现有公开资料、群预览和论坛列表一致，查看不要求好友或成员关系。查询不会订阅陌生用户的变更。
+- `detail_error: true` 时，缺少能力、条数或格式不符整批返回 HTTP 400 `VALIDATION_INVALID_REQUEST`；未认证为 401 `AUTH_NOT_AUTHENTICATED`，账号受限为 403 `PERMISSION_DENIED`，暂时无法对账为 503 `RESOURCE_UNAVAILABLE`。普通模式参见[错误文档](errors.md)。失败时保留缓存，不要将其视为空快照。

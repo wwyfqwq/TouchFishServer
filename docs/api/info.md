@@ -10,7 +10,7 @@
 
 ```json
 {
-    "capabilities" : ["auth_errors_v2"],
+    "capabilities" : ["auth_errors_v2", "profile_versions_v1", "profile_events_v1"],
     "captcha" : <is_captcha>,
     "captcha_provider" : <captcha_provider>,
     "captcha_site_key" : <captcha_site_key>,
@@ -181,7 +181,12 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 
 仅发现能力不会改变响应，读取错误还须传 `detail_error: true`。详见[登录和刷新](auth.md#登录和刷新)。
 
-旧服按原协议处理。换服时重新获取。
+- `profile_versions_v1`：在 [POST /profile/snapshot](avatar.md#资料快照) 的请求体中声明，批量读取公开资料和实际使用的头像版本。
+- `profile_events_v1`：在每条 WS 连接的 [AUTH.LOGIN](notification.md#登录) 中声明，接收有关联的资料变化提示，不需要另发订阅帧。
+
+只支持快照时可在恢复前台或手动刷新时按需对账。
+
+发现失败不会使会话失效，不需要重放。
 
 无需声明[消息同步](message.md#断线恢复示例)的 `event_stream_v1`，也不会为 WebSocket 订阅新事件。
 

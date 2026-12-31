@@ -8,6 +8,7 @@ import db
 import json
 import crypto
 from ws_envelope import WsEnvelope
+from profile_sync import EVENTS as PROFILE_EVENTS
 import asyncio
 import base64
 import os
@@ -134,6 +135,7 @@ class _Outbox:
 
     def __init__(self, websocket, item_limit, byte_limit):
         self.websocket = websocket
+        self.profile_events = False
         self.item_limit = item_limit
         self.byte_limit = byte_limit
         self.frames = deque()
@@ -869,6 +871,18 @@ class InstantConnect():
         """按原样中继一条信令/消息给某用户的所有在线连接。"""
         self._broadcast_raw((uid,), message, exclude_websocket)
 
+    def push_profile_update(self, uids, message):
+        # 订阅随连接的 outbox 一起销毁
+        with self._clients_lock:
+            recipients = self.connected_clients if uids is None else uids
+            outboxes = [
+                box for uid in recipients if uid != -1
+                for ws in self.connected_clients.get(uid, ())
+                if (box := self.send_queue.get(ws)) is not None and box.profile_events
+            ]
+        if outboxes:
+            self._dispatch([(outboxes, message)])
+
     def push_badges_changed(self):
         with self._clients_lock:
             recipients = tuple(self.connected_clients)
@@ -1353,6 +1367,8 @@ class InstantConnect():
                 if revision != self._auth_revision:
                     continue
                 queue = _Outbox(websocket, self.SEND_QUEUE_LIMIT, self.SEND_QUEUE_BYTES)
+                caps = message.get('capabilities')
+                queue.profile_events = isinstance(caps, list) and PROFILE_EVENTS in caps
                 self.connected_clients[-1].remove(websocket)
                 became_online = not self.connected_clients.get(uid)
                 self.connected_clients.setdefault(uid, []).append(websocket)

@@ -112,6 +112,7 @@
 |`POST /avatar/upload_group_avatar`|files.avatar|`gid`\*, `pic`\*|[头像](avatar.md#secret-api)|A|
 |`POST /avatar/upload_logo`|files.avatar|`pic`\*|[头像](avatar.md#secret-api)|A|
 |`POST /avatar/upload_user_avatar`|files.avatar|`pic`\*|[头像](avatar.md#secret-api)|A|
+|`POST /profile/snapshot`|—|`capabilities`, `items`|[资料快照](avatar.md#资料快照)|B|
 
 ## 消息
 
@@ -284,6 +285,10 @@ C 表示客户端，S 表示服务端。下表列出外层 `type`，通知中的
 |`WS AUTH.FAILED`|S → C|[通知](notification.md#登录)|A|
 |`WS AUTH.LOGIN`|C → S|[通知](notification.md#登录)|A|
 |`WS AUTH.LOGIN_SUCCEEDED`|S → C|[通知](notification.md#登录)|A|
+|`WS USER.PROFILE_UPDATED`|S → C|[通知](notification.md#资料变更提示)|B|
+|`WS GROUP.PROFILE_UPDATED`|S → C|[通知](notification.md#资料变更提示)|B|
+|`WS FORUM.PROFILE_UPDATED`|S → C|[通知](notification.md#资料变更提示)|B|
+|`WS ASSET.UPDATED`|S → C|[通知](notification.md#资料变更提示)|B|
 |`WS FILE.MEDIA_READY`|S → C|[文件](file.md#媒体元数据与缩略图)|A|
 |`WS badges_changed`|S → C|[通知](notification.md#哪些推送可以补回来)|B|
 |`WS MESSAGE.EDITED`|S → C|[消息](message.md#编辑消息)|A|
