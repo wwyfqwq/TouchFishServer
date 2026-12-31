@@ -6,7 +6,7 @@
 
 请求体：
 
-```
+```json
 {
     "forum_name" : <forum_name>,
     "introduction" : <introduction>
@@ -21,7 +21,7 @@
 
 请求体：
 
-```
+```json
 {
     "fid" : <fid>,
     "forum_name" : <forum_name>,
@@ -37,7 +37,7 @@
 
 请求体：
 
-```
+```json
 {
 
 }
@@ -47,15 +47,14 @@
 
 一个字符串化的 json，返回体例为：
 
-```
+```json
 {
     "queue_num" : <queue_num>,
-    <qid> : {
+    "<qid>" : {
         "creater" : <creater>,
         "forumname" : <forumname>,
         "introduction" : <introduction>
     }
-    ...
 }
 ```
 
@@ -67,7 +66,7 @@
 
 请求体：
 
-```
+```json
 {
     "qid" : <qid>
 }
@@ -81,7 +80,7 @@
 
 请求体：
 
-```
+```json
 {
     "qid" : <qid>,
     "reason" : <reason>
@@ -94,7 +93,7 @@
 
 返回体：
 
-```
+```json
 [
     [
         <forum_id>,
@@ -114,7 +113,7 @@
 
 请求体：
 
-```
+```json
 {
     "fid" : <fid>,
     "title" : <title>,
@@ -130,9 +129,11 @@
 - 属于发帖用户的有效文件记录；
 - 在同一个帖子中不重复。
 
-单个帖子最多可附加 `max_post_attachments` 个文件，默认值为 `20`；超过限制时发布失败。
+发帖需启用 `forum_ops.post`。`fid` 为整数，`title` 和 `content` 均须传入，去掉首尾空白后不能同时为空。标题最多 30 个字符，正文上限为 `max_post_content_length`（默认 20000，非正数不检查此项）。两个附件字段同时出现时优先读取 `attachments`。单个帖子最多可附加 `max_post_attachments` 个文件，默认值为 `20`。
 
-附件按照请求数组顺序保存。发布成功后帖子会持有文件引用，用户从个人文件列表删除该文件时不会破坏帖子附件。
+成功返回时间戳加 `True`，不直接返回 `pid`。标题超长、附件无效等直接返回时间戳加 `False`，即使启用详细模式也不会转换成 JSON；账号受限等业务错误另见[错误文档](errors.md)。
+
+附件按照请求数组顺序保存。发布成功后帖子会持有文件引用，但引用不等于文件所有权；所有上传者放弃所有权后，不能保证仍可下载，见[文件生命周期](file.md#转存文件)。
 
 如果帖子标题和正文中包含 `@用户名`，被提及的用户会收到 `forum.post.mentioned` 通知。
 
@@ -211,7 +212,7 @@
 
 请求体：
 
-```
+```json
 {
     "fid" : <fid>,
     "pid" : <pid>
@@ -229,9 +230,9 @@
 
 请求体：
 
-```
+```json
 {
-    "fid" : <fid>,
+    "fid" : <fid>
 }
 ```
 
@@ -241,7 +242,7 @@
 
 请求体：
 
-```
+```json
 {
     "fid" : <fid>,
     "pid" : <pid>,
@@ -261,7 +262,7 @@
 
 请求体：
 
-```
+```json
 {
     "fid" : <fid>,
     "pid" : <pid>,
@@ -272,6 +273,172 @@
 其中 `<send_time>` 是评论的时间戳。
 
 如果操作者不是评论发布者（即由他人删除），评论发布者会收到 `forum.comment.deleted` 通知。
+
+---
+
+## 论坛成员
+
+设置论坛图标请参阅[论坛头像](avatar.md)。
+
+- `^ POST /forum/my_memberships` 查询自己加入了哪些论坛。
+
+请求体：`{}`。返回体示例：
+
+```json
+[
+    [3, 0],
+    [5, 50]
+]
+```
+
+每一项为 `[fid, role]`。上例表示自己是论坛 3 的普通成员、论坛 5 的管理员。`role` 为 `0` 时是成员，`50` 是管理员，`100` 是创建者。没有加入过论坛时返回 `[]`。
+
+---
+
+- `^ POST /forum/join` 加入论坛。
+
+请求体：
+
+```json
+{
+    "fid" : <fid>
+}
+```
+
+返回：是否成功（bool）。加入后角色为普通成员。是否已加入请查 `/forum/my_memberships`。
+
+---
+
+- `^ POST /forum/leave` 退出论坛。
+
+请求体示例：
+
+```json
+{
+    "fid" : 3
+}
+```
+
+返回：是否成功（bool）。创建者不能用这个接口退出自己的论坛。
+
+---
+
+- `^ POST /forum/members` 查询论坛成员（论坛管理员或创建者）。
+
+需启用 `forum`，请求中的 `fid` 是论坛编号，调用者取自公共 `token`（示例省略）。例如 3 号论坛创建者查询：
+
+```json
+{"fid":3}
+```
+
+返回体示例（按角色从高到低排列）：
+
+```json
+[
+    [3, 12, 100, 1700000000],
+    [3, 42, 0, 1700000120]
+]
+```
+
+每项为 `[fid, uid, role, join_time]`。成功体直接是数组。权限取决于该论坛的角色，不能仅依据服务器管理身份判断。论坛不存在时详细模式返回 HTTP 404 `RESOURCE_NOT_FOUND`。
+
+例如普通成员或非成员请求相同论坛的名单：
+
+```json
+{"fid":3,"detail_error":true}
+```
+
+HTTP 403（未启用详细模式时业务失败为时间戳加 `False`，不能当作空列表）：
+
+```json
+{"success":false,"error":"PERMISSION_DENIED","error_message":"You do not have permission to perform this action"}
+```
+
+---
+
+> 下面的成员管理和置顶接口受 `forum_ops.moderate` 控制。成员管理只能操作角色低于自己的用户，且授予的角色也必须低于自己的角色。
+
+- `^ POST /forum/add_member` 添加成员。
+
+请求体示例：
+
+```json
+{
+    "fid" : 3,
+    "target_uid" : 42,
+    "role" : 0
+}
+```
+
+`role` 可省略，默认为 `0`。仅创建者可以指定 `50`。目标已经是成员时，服务器按传入的角色更新原记录。
+
+返回：是否成功（bool）。
+
+---
+
+- `^ POST /forum/change_member_role` 调整成员角色。
+
+请求体示例（将刚才加入的成员设为管理员）：
+
+```json
+{
+    "fid" : 3,
+    "target_uid" : 42,
+    "new_role" : 50
+}
+```
+
+`new_role` 只能是整数 `0` 或 `50`。注意这里的字段名不是 `role`，也不能通过传 `100` 转让论坛。
+
+返回：是否成功（bool）。
+
+---
+
+- `^ POST /forum/remove_member` 移除指定成员。
+
+请求体：
+
+```json
+{
+    "fid" : <fid>,
+    "target_uid" : <uid>
+}
+```
+
+返回：是否成功（bool）。要退出自己所在的论坛，请用 `/forum/leave`。
+
+## 置顶帖子
+
+- `^ POST /forum/pin_post` 置顶指定帖子（论坛创建者、服务器 admin 或 root）。
+
+请求体：
+
+```json
+{
+    "fid" : <fid>,
+    "pid" : <pid>
+}
+```
+
+返回：是否成功（bool）。成功时可能向发帖人推送 `forum.post.pinned` 通知。
+
+---
+
+- `^ POST /forum/unpin_post` 取消当前置顶。
+
+请求体：
+
+```json
+{
+    "fid" : <fid>
+}
+```
+
+权限同上。一个论坛只有一个当前置顶，因此这里**不用传 pid**。
+
+返回：是否成功（bool）。
+
+---
 
 ## 论坛通知事件类型
 
@@ -286,6 +453,19 @@
 - `forum.post.mentioned` — 在帖子中被 @提及
 - `forum.post.deleted` — 帖子被他人删除
 - `forum.comment.deleted` — 评论被他人删除
-# 搜索
 
-- `GET /forum/search?query=<文本>&fid=<可选论坛ID>&offset=0&limit=30`：按论坛名、简介、帖子标题和正文进行服务端分页搜索。返回 `forums`、`posts` 和 `total`。
+## 搜索
+
+- `* GET /forum/search?query=<文本>&fid=<可选论坛ID>&offset=0&limit=30`：公开接口，无请求体。`offset` 最小 0，`limit` 限制在 1–50。未指定 `fid` 时分别对论坛名/简介、帖子标题/正文分页，论坛按帖子数降序，帖子按发送时间倒序。指定 `fid` 后只搜索该论坛的帖子，`forums` 固定为空。**`total` 仅统计匹配帖子数**，不是两个数组的长度之和。
+
+指定 `fid` 并命中一条帖子时，HTTP 200：
+
+```json
+{"forums":[],"posts":[{"fid":<fid>,"pid":<pid>,"title":<title>,"sender_uid":<uid>,"content":<content>,"send_time":<send_time>}],"total":1}
+```
+
+数字参数无法转换时，与空白查询或没有结果时一样返回 HTTP 200，客户端应自行检查输入：
+
+```json
+{"forums":[],"posts":[],"total":0}
+```

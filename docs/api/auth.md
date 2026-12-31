@@ -2,13 +2,20 @@
 
 **请确保在阅读本文档前阅读了[主文档](main.md)。**
 
+更换自己的[头像](avatar.md#secret-api)请用 `/avatar/upload_user_avatar`。
+
+> 本页 `^ POST` 示例可省略公共 `token`，调用需要认证的接口时仍须。
+> 以下“详细模式”指请求体含布尔值 `"detail_error" : true`。见[错误文档](errors.md)。
+
+## 登录和刷新
+
 - `^ POST /auth/login` 使用 UID 与密码换取会话令牌（access token + refresh token）
 
-> **注意**：旧版 UID+PASSWORD 直接认证、无 token 的布尔登录返回，以及无 `sid` 的旧版 JWT 已完全不再受支持，必须使用新版 Access Token + Refresh Token 认证。
+> **注意**：当前不再接受 `UID+PWD` 或旧 JWT，若客户端需连接 v5.5.3，请在登录请求中保留 `"jwt": true`。
 
 请求体：
 
-```
+```json
 {
     "uid" : <uid>,
     "password" : <password>,
@@ -20,10 +27,10 @@
 
 成功返回：
 
-```
+```json
 {
-    "token": "<access_jwt>",
-    "refresh_token": "<refresh_token>",
+    "token": <access_token>,
+    "refresh_token": <refresh_token>,
     "expires_in": <access_seconds>,
     "refresh_expires_in": <refresh_seconds>,
     "expires_at": <ts>
@@ -35,53 +42,151 @@
 - `expires_in` / `refresh_expires_in` 可分别通过配置 `jwt_expires_seconds` / `jwt_refresh_expires_seconds` 调整。
 - 达到单用户最大会话数时，最早的会话会被自动吊销，返回体额外包含 `"revoked_oldest": true`。
 
-凭据错误返回 `{"error": "auth_failed"}`；达到单用户最大会话数且无法自动替换旧会话返回 `{"error": "token_limit_reached"}`；账号封禁返回 `{"error": "account_banned"}`；未激活返回 `{"error": "pending_activation"}`。详见[主文档](main.md)的认证章节。
+失败时，未传 `detail_error` 的客户端可能只收到时间戳加 `False`。以下是开启 `detail_error: true` 后的常见情况，详见[错误文档](errors.md#登录失败)：
+
+| 情况 | HTTP | `error` |
+| --- | --- | --- |
+| 凭据错误 | 401 | `AUTH_FAILED` |
+| 达到会话数上限且无法替换旧会话 | 403 | `AUTH_TOKEN_LIMIT_REACHED` |
+| 账号被封禁 | 403 | `account_banned` |
+| 账号未激活 | 403 | `pending_activation` |
+
+`AUTH_FAILED` 并不能唯一确定为密码错误。当前创建会话、签发或登记令牌失败时也可能收到它。处理函数捕获异常后还可能直接返回时间戳加 `False`。
+
+`revoked_oldest` 指的是先前的会话，不是这次拿到的 `token`。本次没有替换旧会话时，返回体不带这个字段。`expires_in` 和 `refresh_expires_in` 的单位都是秒，`expires_at` 是访问令牌到期时的 Unix 时间戳。
+
+---
 
 - `^ POST /auth/refresh` 用 refresh token 轮换会话（无需 access token）
 
 请求体：
 
-```
+```json
 {
-    "refresh_token": "<refresh_token>"
+    "refresh_token": <refresh_token>
 }
 ```
 
-成功返回与登录相同的结构（新的 access token + 新的 refresh token，旧的 refresh token 立即失效）；refresh token 无效/过期返回 `{"error": "auth_failed"}`。
+成功时返回与登录相同的五个令牌及时间字段。请将新 `token` 和 `refresh_token` 一起保存，旧的刷新令牌立即失效。`refresh_expires_in` 从本次签发或轮换时算起，不能直接加到 `expires_at` 上。可按 `expires_at - expires_in + refresh_expires_in` 估算刷新令牌到期时间，以服务端实际会话为准。
 
-会话被主动吊销时返回可区分原因的错误码：被登录设备数上限挤掉为 `{"error": "session_replaced"}`，被其他设备登出为 `{"error": "session_revoked"}`，被管理员强制下线为 `{"error": "session_terminated"}`。access token 失效后，客户端应优先调用本接口续期，而非重新用密码登录。
+刷新令牌缺失、不是字符串或为空时，详细模式返回 HTTP 400 `VALIDATION_INVALID_REQUEST`。账号已完全封禁或待激活时可能返回 HTTP 403 `account_banned` 或 `pending_activation`。
+
+例如，刷新令牌无效或已过期，且请求带有 `detail_error: true`，HTTP 401 的返回体为：
+
+```json
+{
+    "error" : "AUTH_FAILED",
+    "error_message" : "Authentication failed"
+}
+```
+
+当前签发或轮换失败、刷新处理异常也可能返回 `AUTH_FAILED`。若该会话已被吊销，服务端可按已记录的原因返回以下错误（详细模式 HTTP 401，普通模式 HTTP 200 和时间戳加 `False`）：
+
+| 吊销原因 | 业务层原值 | 详细模式下收到的 `error` |
+| --- | --- | --- |
+| 达到登录上限，被新会话替换 | `session_replaced` | `AUTH_SESSION_REPLACED` |
+| 被其他设备登出 | `session_revoked` | `AUTH_SESSION_REVOKED` |
+| 被管理员强制下线 | `session_terminated` | `AUTH_SESSION_TERMINATED` |
+
+> 同一会话只发起一次刷新。收到上面三种错误时需要重新登录；超时、限流或服务器暂时不可用则不能说明会话已被吊销。不要拿旧的刷新令牌反复请求。
+
+---
 
 - `^ POST /auth/validate` 会话探活（仅 access token）
 
 请求体：
 
-```
+```json
 {
-    "token": "<jwt>"
+    "token" : <access_token>
 }
 ```
 
-返回：token 有效时返回 `{"valid": true, "uid": <uid>, "stat": <stat>}`；无认证信息返回 `{"error": "not_authenticated"}`；token 无效/过期返回 `{"error": "token_expired"}`；会话被登录上限挤掉返回 `{"error": "session_replaced"}`，被其他设备登出返回 `{"error": "session_revoked"}`，被管理员强制下线返回 `{"error": "session_terminated"}`。
+返回体示例：
+
+```json
+{
+    "valid" : true,
+    "uid" : 42,
+    "stat" : "user"
+}
+```
+
+`uid` 是当前登录用户的编号，`stat` 是该用户的账号状态。本接口**不签发新令牌**。访问令牌过期时请调用 `/auth/refresh`，不要拿刷新令牌来这里校验。
+
+无认证信息时业务错误为 `not_authenticated`，令牌失效时为 `token_expired`。详细模式下分别为 HTTP 401 `AUTH_NOT_AUTHENTICATED` 和 `AUTH_TOKEN_EXPIRED`。会话被吊销时，具体原因与上面的刷新接口相同。
+
+> [主文档](main.md)中的 `envelope_probe` 例外：客户端不带 token，用详细模式探测 HTTP 信封版本。此时收到可正常解封的 401 是预期结果。
+
+---
+
+## 会话和设备
 
 - `^ POST /auth/sessions/list` 列出当前用户的活跃会话（设备）列表（session 粒度）
 
 请求体：空（携带 `token`）。
 
-返回：`{"sessions": [{"session_id": ..., "created_at": <ts>, "last_seen_at": <ts>, "expires_at": <ts>, "ip": ..., "ua": ..., "is_current": <bool>}], "max_per_user": <n>}`；`is_current` 标记当前请求所属会话。
+返回体示例：
 
-管理员可在请求体携带 `"target_uid": <uid>` 列出指定用户的会话（权限与 `/auth/manage/*` 一致：admin 可查看 user/banned，root 可查看全部）；无权限返回 `{"error": "forbidden"}`。
+```json
+{
+    "sessions" : [
+        {
+            "session_id" : <session_id>,
+            "created_at" : 1700000000,
+            "last_seen_at" : 1700000010,
+            "expires_at" : 1700604800,
+            "ip" : "192.0.2.1",
+            "ua" : "Example",
+            "device_id" : <device_id>,
+            "device_name" : "书房电脑",
+            "label" : "",
+            "platform" : 0,
+            "location" : "",
+            "is_current" : true
+        }
+    ],
+    "max_per_user" : 5
+}
+```
+
+`is_current` 标记当前请求所属会话。这里的 `expires_at` 是会话的到期时间（Unix 秒），不是登录响应里的 access token 到期时间。管理员可传 `{"target_uid":42}` 列出指定用户的会话（admin 可查看 user/banned，root 可查看全部）；此时 `is_current` 均为 `false`。目标编号非整数、用户不存在或权限不足时，详细模式返回 HTTP 403 `PERMISSION_DENIED`。
+
+- `^ POST /auth/sessions/rename` 给活跃会话所属的设备改备注。
+
+请求体示例：
+
+```json
+{
+    "session_id" : <session_id>,
+    "label" : "书房电脑"
+}
+```
+
+`session_id` 为上面会话列表中的非空字符串，`label` 为必填字符串。修改的是设备备注，该设备上的其他会话也会看到新名称。详细模式下，参数不合法返回 HTTP 400 `VALIDATION_INVALID_REQUEST`，找不到对应会话返回 HTTP 404 `RESOURCE_NOT_FOUND`。未关联设备或更新失败时，当前返回 HTTP 500 `SERVER_ERROR`，`error_message` 分别为 `no_device_id` 或 `update_failed`。
+
+成功返回 `{"success": true}`。如果已经知道 `device_id`，也可以直接使用下面的 `/auth/devices/update_label`。
+
+---
 
 - `^ POST /auth/sessions/revoke` 按 `session_id` 吊销指定会话（踢出设备）
 
 请求体：
 
-```
+```json
 {
     "session_id": "<session_id>"
 }
 ```
 
-返回：成功 `{"success": true}`；会话无效 `{"error": "invalid_request"}`；试图吊销当前会话返回 `{"error": "current_session"}`。被吊销会话立即失效，其 WebSocket 连接会被主动断开。
+成功返回 `{"success": true}`，被吊销会话立即失效，服务端会主动断开该会话的 WebSocket 连接。详细模式下，以下错误同样适用于旧接口 `/auth/tokens/revoke`：
+
+| 情况 | HTTP | `error` |
+| --- | --- | --- |
+| 缺少会话编号或编号不是非空字符串 | 400 | `VALIDATION_INVALID_REQUEST` |
+| 指定会话不属于目标用户或已不活跃 | 404 | `RESOURCE_NOT_FOUND` |
+| 尝试吊销当前会话 | 500 | `SERVER_ERROR`，`error_message` 为 `current_session`，不是 `current_token` |
+| 已吊销，但通知连接断开失败 | 503 | `RESOURCE_UNAVAILABLE`，应先重新查询列表 |
 
 管理员可在请求体携带 `"target_uid": <uid>` 吊销指定用户的会话（权限同上，不受 `current_session` 限制）。
 
@@ -95,17 +200,79 @@
 
 > 自会话模型引入后，`jti` 不再作为独立设备标识；一切设备管理以 `session_id` 为粒度。旧字段仅作为兼容别名保留。
 
+- `^ POST /auth/devices/list` 查询本人的设备（按设备而非会话列举）。
+
+请求体：`{}`。返回体示例：
+
+```json
+{
+    "devices" : [
+        {
+            "device_id" : <device_id>,
+            "device_name" : "PC",
+            "platform" : 0,
+            "last_seen" : 1700000000,
+            "label" : "书房电脑"
+        }
+    ]
+}
+```
+
+`last_seen` 为最后活动时间戳。`label` 是自己设置的备注，没设置时是空字符串。
+
+---
+
+- `^ POST /auth/devices/update_label` 修改设备备注。
+
+请求体示例：
+
+```json
+{
+    "device_id" : <device_id>,
+    "label" : "笔记本"
+}
+```
+
+`device_id` 为非空字符串。`label` 最多保留前 64 个字符，省略或传空字符串表示清除备注。成功返回 `{"success": true}`。
+
+---
+
+- `^ POST /auth/devices/revoke` 登出指定设备上的会话。
+
+请求体示例：
+
+```json
+{
+    "device_id" : <device_id>
+}
+```
+
+返回体示例：
+
+```json
+{
+    "success" : true,
+    "sessions_revoked" : 2
+}
+```
+
+`sessions_revoked` 是实际吊销的会话数。只想登出一个会话时，请用 `/auth/sessions/revoke`。
+
+---
+
 - `^ POST /auth/logout` 登出：吊销当前请求所使用的 token
 
 请求体：空（携带 `token`）。
 
-返回：`{"success": true}`。当前 token 被吊销并立即失效，其 WebSocket 连接会被主动断开。未携带有效 token 返回 `{"error": "not_authenticated"}`。
+返回：`{"success": true}`。当前会话被吊销，服务端尝试断开其 WebSocket 连接。未携带 token 时，详细模式返回 HTTP 401 `AUTH_NOT_AUTHENTICATED`；已失效的 token 也可能在进入接口前被拒，见 `/auth/validate`。
+
+## 个人资料
 
 - `^ POST  /auth/change_sign` 改变个性签名
 
 请求体：
 
-```
+```json
 {
     "new_sign" : <sign>
 }
@@ -119,7 +286,7 @@
 
 请求体：
 
-```
+```json
 {
     "new_introduction" : <new_intro>
 }
@@ -133,7 +300,7 @@
 
 请求体：
 
-```
+```json
 {
     "new_pwd" : <new_pwd>
 }
@@ -149,7 +316,7 @@
 
 请求体：
 
-```
+```json
 {
     "change_uid" : <uid>,
     "new_auth": <user_stat>
@@ -171,6 +338,86 @@
 
 返回体：若更改成功，返回时间戳加 `True`。若无权限或更改失败，返回时间戳加 `False`。
 
+## 徽章
+
+- `^ POST /auth/badges/list` 查看徽章定义和生效的用户徽章。
+
+请求体：`{}`。例如管理员查询时，服务器上只有一个手动授予的徽章：
+
+```json
+{
+    "success" : true,
+    "badges" : [
+        {
+            "id" : "demo",
+            "label" : "活动参与者",
+            "description" : "参加过社区活动",
+            "color" : "#2563EB",
+            "icon" : "",
+            "auto_roles" : []
+        }
+    ],
+    "effective" : {"42" : ["demo"]},
+    "grants" : {"42" : ["demo"]}
+}
+```
+
+`badges` 是定义列表。`effective` 按字符串形式的 uid 给出生效的徽章编号数组，合并角色自动授予与手动授予，不限当前用户；无徽章的用户可不出现。只有管理人员能看到手动授予的 `grants`。写入后请重新查询以取得生效结果。
+
+---
+
+- `^ POST /auth/badges/save` 创建或修改徽章（仅 root）。
+
+请求体示例：
+
+```json
+{
+    "label" : "活动参与者",
+    "description" : "参加过社区活动",
+    "color" : "#2563EB",
+    "icon" : "",
+    "auto_roles" : []
+}
+```
+
+最小创建请求：`{"label":"活动参与者","color":"#2563EB"}`。修改时另传原徽章的 `id`（1–32 个小写英文字母或数字），会替换整个定义。`label` 非空且最长 24 字符，`description` 最长 200 字符，`color` 格式为 `#RRGGBB`，`icon` 最长 64 字符，仅用小写英文字母、数字和下划线。`auto_roles` 是不重复的角色数组，可选 `admin`、`banned`、`root`、`user`。未传 `description`、`icon` 时按空字符串处理，未传 `auto_roles` 时按空数组处理。
+
+成功返回 `{"success": true, "id": "demo"}`。下文的 `demo` 均应换成这里取得的编号。
+
+---
+
+- `^ POST /auth/badges/grant` 授予或收回徽章（admin 或 root）。
+
+请求体示例：
+
+```json
+{
+    "id" : "demo",
+    "target_uid" : 42,
+    "enabled" : true
+}
+```
+
+`target_uid` 必须为 0 至 2147483647 的整数。admin 仅能操作 `user` 和 `banned`，root 可操作上述四种角色。`enabled` 是布尔值。设为 `false` 取消手动授予，**不会删除徽章定义**，也不取消角色自动授予。成功返回 `{"success": true, "id": "demo"}`。
+
+---
+
+- `^ POST /auth/badges/delete` 删除徽章定义（仅 root）。
+
+请求体示例：
+
+```json
+{
+    "id" : "demo"
+}
+```
+
+删除定义同时清除它的手动授予记录，成功返回 `{"success": true, "id": "demo"}`。
+
+徽章接口的详细模式错误：字段错误为 HTTP 400 `VALIDATION_INVALID_REQUEST`；权限不足为 403 `PERMISSION_DENIED`；找不到徽章或用户为 404 `RESOURCE_BADGE_NOT_FOUND` 或 `RESOURCE_USER_NOT_FOUND`；已有 32 个定义时再创建为 409 `BADGE_LIMIT`；服务不可用为 503 `RESOURCE_UNAVAILABLE`。普通模式下这些业务错误均为 HTTP 200 和时间戳加 `False`。
+
+---
+
 ## 管理接口
 
 以下接口要求操作者至少拥有 `admin` 权限。
@@ -182,11 +429,13 @@
 - `root` 账号仅允许 `root` 修改或删除
 - 服务端必须至少保留一个 `root`
 
+以下五种写入操作成功和失败均可能只返回 HTTP 200 和时间戳加 `True` / `False`，开启详细模式也不会改变直接返回的 bool。修改角色或密码、封禁、删除账号时，数据写入和断开连接是先后执行的；后一步失败也可能返回 `False`。断线或结果不明时先用 `/auth/manage/list` 核对账号状态，不要自动重复提交。
+
 - `^ POST /auth/manage/create`
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "username" : <username>,
@@ -198,10 +447,9 @@
 }
 ```
 
-其中 `token` 是操作者的会话 access token，`target_password` 是新建账号的密码。`new_auth` 可省略，默认值为 `user`；只接受 `user/admin/root`，
-`banned` 会被拒绝（封禁是处罚，建号之后用 `/auth/manage/ban`）。
+其中 `token` 是操作者的会话 access token。除它以外，仅 `username` 和 `target_password` 必填。
 
-权限约束与上文一致：`root` 可创建任意角色账号，`admin` 只能创建 `user`。
+用户名与密码分别满足 `min_username_length` 和 `min_password_length`（未配置时为 4 和 8）；用户名还须为 4–20 个字符，不含空格且不能是保留名。`new_auth` 默认 `user`；`admin` 只能创建 `user`。`root` 可创建 `user`、`admin`、`root`，当前建号实现也接受 `pending`（待激活，必须提供有效邮箱）。`banned` 会被拒绝，封禁请在建号后使用 `/auth/manage/ban`。
 
 返回体：若创建成功，返回时间戳加 `True`，否则返回时间戳加 `False`。
 
@@ -209,7 +457,7 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "change_uid" : <target_uid>,
@@ -222,10 +470,9 @@
 }
 ```
 
-除 `token/change_uid` 外，其余字段均为可选；仅会更新请求体里显式提供的字段。
+除 `token` 和目标用户编号 `change_uid` 外，至少提供一个要更新的字段。仅修改签名时提供 `change_uid` 和 `sign` 即可。修改密码或角色会使目标用户原认证版本失效，并尝试断开连接。
 
-`new_auth` 同样只接受 `user/admin/root`，目标账号处于封禁状态时不允许改角色
-（需先解除封禁）。
+更新时 `new_auth` 只接受 `user/admin/root`。目标账号标记为 `banned` 时不允许改角色，需先解除封禁。
 
 权限约束与 `/auth/change_auth` 一致。若要清空邮箱，可将 `email` 设为 `null` 或空字符串。
 
@@ -235,7 +482,7 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "change_uid" : <target_uid>
@@ -247,9 +494,7 @@
 处罚分两档，均支持永久与临时：
 
 - `ban_full` 完全封禁：无法登录，也无法用 refresh token 续期。
-- `ban` 只读封禁：可以登录、可以浏览，但**任何写入都被拒绝**。
-  只能提交 `appeal` 类型的工单且限流。
-
+- `ban` 只读封禁：可以登录、浏览，不能发送消息、修改资料等。新建[工单](operations.md#工单)仅允许 `appeal`，24 小时内限一次。
 
 `root` 可封禁任意账号，`admin` 只能封禁 `user` 或 `banned` 账号。
 
@@ -261,15 +506,14 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "change_uid" : <target_uid>
 }
 ```
 
-解封：撤销目标账号所有生效中的 `ban_full` 处罚，并清除 `users.stat = banned`（仅作为标记，不是真实状态）。
-角色会重置为 `user`。
+撤销目标账号所有生效中的 `ban_full` 处罚。仅当账号角色原来是 `banned` 时才重置为 `user`；不清除 `ban` 或 `mute`。要撤销单条处罚，使用[处罚撤销](operations.md#处罚)接口。
 
 权限与 `/auth/manage/ban` 一致。返回时间戳加 `True` / `False`。
 
@@ -277,7 +521,7 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "change_uid" : <target_uid>
@@ -292,22 +536,23 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
-    "offset" : <offset>,
-    "limit" : <limit>,
-    "query" : <optional search keyword>
+    "offset" : 0,
+    "limit" : 50,
+    "query" : <query>,
+    "sort" : "name"
 }
 ```
 
-其中 `offset` 为从 0 开始的偏移量（默认 `0`），`limit` 为本次返回上限（默认 `50`，最大 `500`）。
+除 `token` 外均可省略。`offset` 为从 0 开始的偏移量（默认 `0`），`limit` 为本次返回上限（默认 `50`，至少 1，超过 `500` 按 500 处理）。`sort` 为 `time`（默认，创建时间降序，同时间按 uid 降序）或 `name`（用户名升序，同名按 uid 升序）。
 
 `query` 可选，按用户名、邮箱或 UID 的子串在**全部用户**中搜索（不区分大小写的用户名/邮箱匹配），搜索时 `offset` 仍作用于过滤后的结果集。
 
 返回体：
 
-```
+```json
 {
     "users" : [
         {
@@ -323,13 +568,27 @@
     "offset" : <offset>,
     "limit" : <limit>,
     "total" : <matching_total>,
+    "sort" : <sort>,
     "has_more" : <has_more>
 }
 ```
 
 `total` 为符合 `query` 条件（未传则全部）的用户总数，`has_more` 表示当前偏移之后是否还有更多用户。
 
-该接口要求操作者至少拥有 `admin` 权限。
+例如没有符合条件的用户时：
+
+```json
+{
+    "users" : [],
+    "offset" : 0,
+    "limit" : 50,
+    "total" : 0,
+    "sort" : "name",
+    "has_more" : false
+}
+```
+
+此接口与前述写入接口不同，失败时能返回详细错误：非管理人员为 HTTP 403 `PERMISSION_DENIED`，`query` 非字符串且非 `null` 或 `sort` 未知为 HTTP 400 `VALIDATION_INVALID_REQUEST`，分页参数解析异常等为 HTTP 503 `RESOURCE_UNAVAILABLE`。普通模式均为 HTTP 200 和时间戳加 `False`。
 
 ## 服务配置接口
 
@@ -339,7 +598,7 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>
 }
@@ -347,7 +606,7 @@
 
 返回体：
 
-```
+```json
 {
     "server_name" : <server_name>,
     "port_api" : <port_api>,
@@ -377,7 +636,7 @@
 
 `settings_spec` 是服务器可配置项的规格列表，客户端据此只展示当前支持的设置项：
 
-```
+```json
 [ {"key" : "server_name", "type" : "str", "default" : "TouchFish", "category" : "general"}, ... ]
 ```
 
@@ -387,7 +646,7 @@
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "server_name" : <server_name>,
@@ -415,7 +674,7 @@
 - `file_last_time` 必须是大于等于 `0` 的整数
 - `file_ref_last_time` 支持 `-1` 表示引用永不过期（默认）
 - `groups_limit`、`single_group_max_people`、`max_file_size` 支持传入 `-1` 表示不限制
-- `features` 只接受已知键（见 `/info` 的 `features` 结构），叶值必须是布尔；未提交的键保持不变（深合并）。关闭后对应写端点返回 `FEATURE_DISABLED_*`（403）
+- `features` 只接受已知键（见 `/info` 的 `features` 结构），叶值必须是布尔；未提交的键保持不变（深合并）。关闭后受功能开关拦截的写端点在详细模式下返回 `FEATURE_DISABLED_*`（403），普通模式下返回时间戳加 `False`（200）
 - `allow_register` 控制是否允许平台与客户端自助注册新账号；关闭后既有账号不受影响
 - `external_auth_url` 填 TouchFish Auth 基址；留空表示禁用外部登录
 - `platform_auth_*` 见下文「平台专用端点 `/auth/platform/*`」一节
@@ -424,28 +683,32 @@
 
 返回体与 `/auth/server_settings/query` 相同。更新成功后服务端会立即热重载配置（含 WS 功能开关快照）。
 
-- `^ POST /avatar/upload_default_avatar`
+修改默认头像或站点标志请看[头像文档](avatar.md#secret-api)。这些接口也允许 admin 调用，不要求 root。
 
-请求体：
+- `^ POST /auth/change_rate_limits` 修改请求频率限制（仅 root）。
 
-```
+请求体示例：
+
+```json
 {
-    "token" : <access_token>,
-    "type" : <asset_type>,
-    "pic" : <base64_png>
+    "rate_limits" : {
+        "default" : {"requests" : 60, "range" : 60},
+        "/auth/login" : {"requests" : 10, "range" : 60}
+    }
 }
 ```
 
-其中 `<asset_type>` 允许为 `logo`、`forum`、`user`、`group`。
-`<base64_png>` 需要是 PNG 图片的 Base64 编码内容。
+`requests` 为次数，`range` 为秒数。上例中登录接口每 60 秒最多请求 10 次。传 `{"rate_limits": null}` 会清空整套限制，不是只删除某条规则。
 
-该接口要求操作者至少拥有 `admin` 权限。
+返回：修改是否成功（bool）。限流时客户端如何处理见[主文档](main.md#限流)。
+
+---
 
 - `^ POST /auth/change_captcha` 改变是否要开启验证码注册，以及验证码的提供方
 
 请求体：
 
-```
+```json
 {
     "token" : <access_token>,
     "change_to" : <new_stat>,
@@ -467,7 +730,7 @@
 | `captcha_site_key` | 第三方验证码的 site key（公钥），会随 `/info` 下发用于客户端渲染 |
 | `captcha_secret` | 第三方验证码的 secret（私钥），仅供服务端调用供应商校验接口使用，**不会下发** |
 
-`captcha_provider` 传入未知取值时返回 `{"error": "invalid_request"}`。
+`captcha_provider` 传入未知取值时，普通模式为 HTTP 200 和时间戳加 `False`，详细模式为 HTTP 400 `VALIDATION_INVALID_REQUEST`。
 
 返回体：修改成功为时间戳加 `True`，修改失败为时间戳加 `False`。
 
@@ -486,7 +749,7 @@
 
 请求体：
 
-```
+```json
 {
     "change_to" : <new_stat>,
     "verify_email" : <verify_email>,
@@ -504,7 +767,7 @@
 
 请求体：
 
-```
+```json
 {
     "new_email" : <email>
 }
@@ -524,7 +787,7 @@
 
 返回体：若未启用验证码，返回体为空。若启用了验证码且 `captcha_provider` 为 `image`，返回体为：
 
-```
+```json
 {
     "pic" : <pic>,
     "stamp" : <stamp>
@@ -552,6 +815,24 @@
 
 客户端拿到 token 后，在 `/auth/register` 中以 `captcha_token` 字段提交。
 
+## 查询用户
+
+- `* GET /auth/uids?uids=<uid1>,<uid2>` 批量查询用户公开资料。
+
+例如已从[好友列表](friend.md)取到了 12、34 两个 uid，直接请求 `/auth/uids?uids=12,34` 即可，**不需要逐个查询**。最多取 100 个数字编号，忽略不存在的用户。
+
+返回体结构：
+
+```json
+{
+    "12" : <user_info>,
+    "34" : <user_info>
+}
+```
+
+其中 `<user_info>` 与下方单个用户查询的返回体相同。键是字符串，未公开的邮箱返回空字符串。没有查到任何用户时返回 `{}`。
+
+---
 
 - `* GET /auth/uid/<uid>` 查询用户（以 `uid` 为键）相关信息
 
@@ -559,7 +840,7 @@
 
 返回体：
 
-```
+```json
 {
     "uid" : <uid>,
     "username" : <username>,
@@ -578,27 +859,30 @@
 
 - `* GET /auth/username/<username>` 查询用户，以 `username` 查询。
 
-返回体和返回体含义同上。
+返回体和返回体含义同上。例如 `GET /auth/username/example-user` 未找到该用户时，返回 HTTP 200 和空对象 `{}`。请求超时、非 200、收到 HTML 或无法解析的响应均不能据此判断用户不存在。
 
 - `^ POST /auth/query_self` 查询自己的完整资料（鉴权）。
 
 请求体：同其它 secret 接口（无需额外字段）。
 
-返回体与 `/auth/uid/<uid>` 相同，但 `<email>` 恒为真实邮箱，并追加：
+返回体与 `/auth/uid/<uid>` 相同，但 `<email>` 返回账号登记值，不受公开开关影响。以下是追加字段示例：
 
-```
+```json
 {
-    "public_email" : <true_or_false>,
-    "show_read_status" : <true_or_false>,
-    "show_online_status" : <true_or_false>
+    "public_email" : false,
+    "show_read_status" : true,
+    "show_online_status" : false,
+    "restriction" : null
 }
 ```
+
+有正在生效的只读封禁或禁言时，`restriction` 形如 `{"kind":"mute","reason":"连续刷屏","expires_at":1700003600}`。`kind` 为 `ban` 或 `mute`，`expires_at` 为 Unix 秒，未设置到期时间时为 `null`。
 
 - `^ POST /auth/change_public_email` 设置邮箱是否对外公开（鉴权）。
 
 请求体：
 
-```
+```json
 {
     "public_email" : <true_or_false>
 }
@@ -610,7 +894,7 @@
 
 请求体（字段可选，缺省表示不改动；至少提供一个）：
 
-```
+```json
 {
     "show_read_status" : <true_or_false>,
     "show_online_status" : <true_or_false>
@@ -620,17 +904,41 @@
 - `show_read_status`：是否向他人展示自己的已读状态（默认展示）。关闭后私聊对方不再收到你的已读回执与推送。
 - `show_online_status`：是否向好友展示自己的在线状态（默认展示）。关闭后好友侧立即清除在线指示，且不再收到你的上下线事件。
 
-所有字段必须为布尔值；至少提供一个字段，否则不产生任何改动。
+例如只关闭在线状态，保留原来的已读设置（省略公共 `token`）：
 
-成功按 bool 约定返回时间戳加 `True`（与 `/auth/change_pwd` 等一致）。被拒时返回 JSON 错误对象（**仅当请求声明了 `detail_error: true`**，未声明时按[错误文档](errors.md)回 bool 接口的纯文本）：`auth_failed` / `invalid_request`（字段不是布尔值、或一个字段都没给）。
+```json
+{
+    "show_online_status" : false,
+    "detail_error" : true
+}
+```
 
-变更会向该账号所有在线连接推送 `PRIVACY.UPDATED`（附带变更字段），便于多端同步。
+两个开关至少传一个，必须用 JSON 布尔值，不能用字符串 `"false"` 或数字 `0`。成功时两种模式都返回 HTTP 200 和时间戳加 `True`，例如 `1700000000.0True`。
+
+| 处理函数拒绝的原因 | 普通模式 | `detail_error: true` |
+| --- | --- | --- |
+| 没有提供开关，或开关类型错误 | HTTP 200，时间戳加 `False` | HTTP 400，`VALIDATION_INVALID_REQUEST` |
+| 用户校验失败 | HTTP 200，时间戳加 `False` | HTTP 401，`AUTH_FAILED` |
+
+例如仅传 `token` 和 `detail_error: true`，未传两个开关时，解密后得到：
+
+```json
+{
+    "success" : false,
+    "error" : "VALIDATION_INVALID_REQUEST",
+    "error_message" : "Request parameters are invalid"
+}
+```
+
+`invalid_request`、`auth_failed` 是封装前的业务码。进入处理函数之前，会话失效或账号只读等也可能被拒，见[错误文档](errors.md)。
+
+成功后服务端尝试向该账号的在线连接推送 `{"type":"PRIVACY.UPDATED","show_online_status":false}`，只带这次提交的开关。**两个开关依次校验并写入**：如果 `show_read_status` 合法而 `show_online_status` 非法，前者可能已经生效，但不会发出这次推送。收到失败响应或断线后，可调用 `/auth/query_self` 核对实际值。
 
 - `^ POST /auth/mention_candidates` 获取可被 @提及的用户列表。
 
 请求体：
 
-```
+```json
 {
 
 }
@@ -638,7 +946,7 @@
 
 返回体：
 
-```
+```json
 [
     {
         "uid" : <uid>,
@@ -649,10 +957,44 @@
 
 过滤掉当前用户以及被封禁的账号。返回结果按 `username` 升序排列。用于客户端在输入 `@` 时提供候选用户列表。
 
+## 找回密码
+
+- `POST /auth/forgot_password` 请求发送重置密码的邮件。
+
+请求体示例：
+
+```json
+{
+    "email" : <email>
+}
+```
+
+返回：是否成功（bool）。不需要登录。发送成功后请等待邮件，不要反复提交。
+
+---
+
+- `POST /auth/reset_password` 使用邮件中的验证码重置密码。
+
+请求体示例：
+
+```json
+{
+    "email" : <email>,
+    "activate_code" : "012345",
+    "new_pwd" : <new_pwd>
+}
+```
+
+`email` 须与找回时的一致。六位验证码可用字符串传递，这样不会丢掉开头的 0。
+
+返回：是否成功（bool）。验证码错误或已失效时返回 `False`。修改成功后请使用新密码登录。
+
+---
+
 - `POST /auth/activate` 激活账号（只有要求邮箱验证的服务器会要求）
 
 请求体：
-```
+```json
 {
     "uid" : <uid>,
     "activate_code" : <code>
@@ -686,7 +1028,7 @@
 
 请求体：
 
-```
+```json
 {
     "username" : <username>,
     "password" : <password>,
@@ -704,17 +1046,15 @@
 - `image`（默认）：传入 `captcha_stamp` 和 `captcha_code`。`captcha_stamp` 请填写 `/auth/captcha` 返回体中的 `stamp`；该值返回为整数，服务端校验时会将其转为整数处理。图片验证码**一次性有效**：无论校验是否通过，该 `stamp` 都会立即作废，客户端必须重新调用 `/auth/captcha` 获取新验证码后才能重试。
 - 第三方（`turnstile` / `hcaptcha` / `recaptcha`）：传入 `captcha_token`，即 `/auth/captcha/page` 渲染页回调返回的 token。
 
-验证码校验失败（错误、过期或已使用）返回 `{"error": "captcha_invalid"}`（详细模式下为 `CAPTCHA_INVALID`，HTTP 400），客户端应重新获取验证码后重试。
+若验证码和邮箱激活均未启用，只需提供 `username` 和 `password`。注册成功返回时间戳加 `True`。需要邮箱验证时必须提供邮箱，用户初始状态为 `pending`。
 
-> **注意**：验证码校验失败**不再**返回旧版的 `时间戳 + False`，而是返回上述错误对象，客户端需要按新格式处理。
+| 情况 | 普通模式 | 详细模式 |
+| --- | --- | --- |
+| 验证码错误、过期或已使用 | HTTP 200，时间戳加 `False` | HTTP 400 `CAPTCHA_INVALID`，需重新获取验证码 |
+| 注册关闭（`/info` 中 `allow_register` 为 `false`） | HTTP 200，时间戳加 `False` | HTTP 403 `REGISTER_DISABLED`，不创建账号 |
+| 用户名或密码未达长度要求、缺少要求的邮箱、创建失败 | HTTP 200，时间戳加 `False` | 与普通模式相同 |
 
-如果服务器不启用邮箱激活，`<email>` 是可以省略的。
-
-注册成功返回时间戳加 True，否则返回时间戳加 False。需要邮箱验证时，用户初始状态为 `pending`。
-
-**注册开关**：实例配置 `allow_register`（默认 `true`，可从 `/info` 读取）为 `false` 时，
-该端点返回 `{"error": "register_disabled"}`（详细模式下为 `REGISTER_DISABLED`，HTTP 403），
-不会创建账号。外部登录平台也应据此拒绝新账户的开通，客户端应隐藏注册入口。
+`allow_register` 默认 `true`，关闭时客户端应隐藏注册入口。普通模式不能凭 `False` 单独判断验证码是否错误。
 
 ## 第三方签发（外部平台登录）
 
@@ -802,7 +1142,7 @@
 
 请求体：
 
-```
+```json
 {
     "external_token": "<外部签发的 JWT>",
     "device_id": "<可选，设备标识>",
@@ -815,25 +1155,26 @@
 
 成功返回与 `/auth/login`（`jwt:true`）相同：
 
-```
+```json
 {
-    "token": "<access_jwt>",
-    "refresh_token": "<refresh_token>",
+    "token": <access_token>,
+    "refresh_token": <refresh_token>,
     "expires_in": <access_seconds>,
     "refresh_expires_in": <refresh_seconds>,
     "expires_at": <ts>
 }
 ```
 
-错误：
+普通模式遇到以下错误均返回 HTTP 200 和时间戳加 `False`，详细模式如下：
 
-| 返回 | 说明 |
-| --- | --- |
-| `{"error": "external_token_invalid"}` | 外部 token 缺失、验签失败、过期，或 `iss` 不在配置中 |
-| `{"error": "external_not_linked"}` | 身份有效但未绑定本地账号，且该 issuer 未开启 `allow_auto_create`（应先用 `/auth/external/bind` 绑定） |
-| `{"error": "user_banned"}` | 所绑定账号已被封禁 |
-| `{"error": "conflict"}` | 自动建号失败（用户名等资源冲突） |
-| `{"error": "token_limit_reached"}` | 达到 `jwt_max_per_user` 上限且无法自动替换旧会话 |
+| HTTP | `error` | 说明 |
+| --- | --- | --- |
+| 401 | `EXTERNAL_TOKEN_INVALID` | 外部 token 缺失、验签失败、过期、`iss` 未配置或找不到已绑定的用户 |
+| 403 | `EXTERNAL_NOT_LINKED` | 身份有效但未绑定本地账号，且该 issuer 未开启 `allow_auto_create`（应先用 `/auth/external/bind` 绑定） |
+| 403 | `RESOURCE_USER_BANNED` | 所绑定账号已被封禁或尚未激活，封装前为 `user_banned`，不要套用密码登录的错误码 |
+| 409 | `CONFLICT` | 自动建号或绑定冲突 |
+| 403 | `AUTH_TOKEN_LIMIT_REACHED` | 达到 `jwt_max_per_user` 上限且无法自动替换旧会话 |
+| 401 | `AUTH_FAILED` | 本地会话签发失败 |
 
 > **注意**：外部 token 必须放在 `external_token` 字段中，**不能放在 `token` 字段**——`token` 字段会被当成本地认证信息处理。
 
@@ -843,7 +1184,7 @@
 
 请求体：
 
-```
+```json
 {
     "token": "<本地 access token>",
     "external_token": "<外部签发的 JWT>"
@@ -852,26 +1193,26 @@
 
 返回 `{"success": true}`；重复绑定同一身份到同一账号时为幂等成功。
 
-错误：`{"error": "external_token_invalid"}`；`{"error": "external_already_linked"}`（该身份已绑定其他账号，或当前账号在该 issuer 下已有其他绑定）。
+详细模式错误：外部身份无效为 HTTP 401 `EXTERNAL_TOKEN_INVALID`；该身份已绑定其他账号，或当前账号在该 issuer 下已有其他绑定时为 HTTP 409 `EXTERNAL_ALREADY_LINKED`。
 
 ### POST /auth/external/unbind 解绑外部身份
 
 请求体：
 
-```
+```json
 {
     "token": "<本地 access token>",
     "iss": "<issuer>"
 }
 ```
 
-返回 `{"success": true}`；无此绑定返回 `{"error": "not_found"}`。解绑不影响本地账号、既有会话与密码。
+返回 `{"success": true}`；详细模式下 `iss` 缺失或不是非空字符串为 HTTP 400 `VALIDATION_INVALID_REQUEST`，无此绑定为 HTTP 404 `RESOURCE_NOT_FOUND`。解绑不影响本地账号、既有会话与密码。
 
 ### POST /auth/external/list 查询已绑定身份
 
 请求体：
 
-```
+```json
 {
     "token": "<本地 access token>"
 }
@@ -879,7 +1220,7 @@
 
 返回：
 
-```
+```json
 {
     "identities": [
         {"iss": <issuer>, "sub": <外部用户标识>, "created_at": <ts>}
@@ -895,7 +1236,7 @@
 
 配置（实例 `config.json`）：
 
-```
+```json
 {
     "platform_auth_enabled": true,
     "platform_auth_issuer": "https://auth.example.com",
@@ -931,7 +1272,7 @@
 
 校验 TouchFish 凭据并建立 `(iss, sub) -> uid` 映射。
 
-```
+```json
 {
     "iss": "<平台 issuer>",
     "sub": "<平台用户标识>",
@@ -944,18 +1285,22 @@
 **总是先校验密码再判断映射**：`(iss, sub)` 已指向同一 uid 时幂等返回 `created: false`，
 因此它也可以当作"只验密码、无副作用"的接口使用。
 
-错误：`platform_not_configured`、`external_token_invalid`（iss 不匹配）、`invalid_request`、
-`auth_failed`（账号或密码错误）、`user_banned`、`external_already_linked`（该 uid 已绑定其他 sub）。
+通过平台调用方检查后，绑定失败在普通模式为 HTTP 200 和时间戳加 `False`。详细模式下：
+
+- HTTP 400：`PLATFORM_NOT_CONFIGURED`（未配置 issuer）或 `VALIDATION_INVALID_REQUEST`（参数错误）。
+- HTTP 401：`EXTERNAL_TOKEN_INVALID`（iss 不匹配）或 `AUTH_FAILED`（账号或密码错误）。
+- HTTP 403：`RESOURCE_USER_BANNED`（账号标记为封禁或待激活）。
+- HTTP 409：`EXTERNAL_ALREADY_LINKED`（外部身份已绑定他人，或该 uid 已绑定其他 sub）。
 
 #### POST /auth/platform/unbind
 
 按 `(iss, sub)` 解绑，不递增 `auth_version`（不会踢掉该用户所有设备）。
 
-```
+```json
 {"iss": "<平台 issuer>", "sub": "<平台用户标识>"}
 ```
 
-返回 `{"success": true}`；无此映射时同样返回成功（幂等）。错误：`external_token_invalid`、`invalid_request`、`conflict`。
+返回 `{"success": true}`；无此映射时同样返回成功（幂等）。详细模式下，issuer 未配置或不匹配为 HTTP 401 `EXTERNAL_TOKEN_INVALID`，`sub` 不合法为 HTTP 400 `VALIDATION_INVALID_REQUEST`，解除映射失败为 HTTP 409 `CONFLICT`。
 
 #### GET /auth/platform/status
 

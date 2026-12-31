@@ -275,7 +275,9 @@ TFV5 的消息系统由两部分组成：
 
 若来源是合并转发（`redirect`）等复合消息，则不携带其内部具体内容，仅保留转发标记。
 
-转发不会为快照里的文件新增引用计数，也不生成 `forward_preview`。受全局开关 `chat.forward` 控制（关闭时返回 `FEATURE_DISABLED_CHAT_FORWARD`）。
+转发不会为快照里的文件新增引用计数，`forward_preview` 为 `null`。受全局开关 `chat.forward` 控制（关闭时详细模式返回 `FEATURE_DISABLED_CHAT_FORWARD`）。v5.5.3 没有此路径，不能用合并转发代替单条转发后假定两者语义相同。
+
+成功时 `status` 为 `sent`，`mid` 为新消息编号，`client_mid` 对应客户端发送标识，`message` 为转发后的消息对象。来源不存在、已撤回或为事件行时，详细模式返回 HTTP 404 `RESOURCE_NOT_FOUND`。
 
 ### 合并转发
 
@@ -286,9 +288,7 @@ TFV5 的消息系统由两部分组成：
 
 已撤回与事件行不可选。来源是复合消息（`redirect`/`forward`）时，快照仅保留来源标记，不再内嵌其内部正文。同样受全局开关 `chat.forward` 控制。
 
-失败返回 JSON 错误对象 `{"success": false, "error": "<错误码>"}`（**仅当请求声明了 `detail_error: true`**；未声明时按[错误文档](errors.md)继续回 bool 接口的纯文本）：`invalid_request` / `auth_failed` / `banned` /
-`not_friends` / `not_group_member` / `not_found` / `invalid_quote` / `message_too_long` / `file_unavailable` /
-`client_mid_conflict` / `unavailable`，`detail_error` 模式下为规范化错误码。
+成功体的外层字段同单条转发，`message.content_type` 为 `redirect`。普通模式的业务错误可能只有时间戳加 `False`；详细模式常见 `error` 为 `VALIDATION_INVALID_REQUEST`（400）、`PERMISSION_NOT_FRIENDS` 或 `PERMISSION_NOT_GROUP_MEMBER`（403）、`RESOURCE_NOT_FOUND`（404）、`MESSAGE_CLIENT_MID_CONFLICT`（409）、`RESOURCE_UNAVAILABLE`（503）。详见[错误表](errors.md)。
 
 
 ### 聊天列表
@@ -524,6 +524,37 @@ TFV5 的消息系统由两部分组成：
 
 ---
 
+### 断线恢复示例
+
+假设刚才同步到 `G12` 的第 40 行，发送消息后，没等收到 `message.ack` 就断开了连接。重连时先按[通知文档](notification.md#建立连接)重新登录，再调用 `/message/sync`。
+
+不处理事件行的旧客户端，请求体示例：
+
+```json
+{
+    "room_id" : "G12",
+    "last_seq" : 40
+}
+```
+
+支持事件行的客户端向支持该功能的服务器请求时，请求体示例：
+
+```json
+{
+    "room_id" : "G12",
+    "last_seq" : 40,
+    "capabilities" : ["event_stream_v1"]
+}
+```
+
+如果第 41 行是撤回事件，第 42 行是聊天消息，新客户端将第 41 行的变更应用到原消息上，再显示第 42 行。旧客户端只看到第 42 行，不能因为缺少第 41 行而一直请求这一页。
+
+`capabilities` 只对本次查询有效。接着调用 `/message/history` 时，需要再传一次，**不需要发 WebSocket 订阅帧**。新客户端连接旧服时仍要能处理不带事件行的结果，必要时重新查询房间状态。
+
+收到同步结果后，先用 `client_mid` 找到自己刚发的消息，再按房间和 `mid` 合并。同步不会重新发送 ACK。只有确实需要重试时才沿用原 `client_mid` 和原内容，不要换一个编号再发一次。
+
+---
+
 ### 撤回消息
 
 - `^ POST /message/recall` 撤回一条消息。
@@ -568,7 +599,7 @@ TFV5 的消息系统由两部分组成：
 
 这里的 `message` 是脱敏后的原始消息记录，不包含 `quote_preview`、`file` 或 `mentioned_uids`。
 
-失败返回 `success = false`，`error` 为 `invalid_request`、`auth_failed`、`not_found`、`forbidden` 或 `already_recalled`。
+详细模式下，撤回失败的常见错误为 `VALIDATION_INVALID_REQUEST`（400）、`AUTH_FAILED`（401）、`RESOURCE_NOT_FOUND`（404）、`PERMISSION_DENIED`（403）或 `MESSAGE_ALREADY_RECALLED`（409）。普通模式不能依赖 `success` 或 `error` 字段。
 
 撤回是软删除：原始正文和文件哈希仍保留在数据库中；普通历史、聊天列表、回复摘要和实时事件只能看到脱敏后的撤回占位。撤回文件消息不会减少文件引用计数。
 
@@ -693,7 +724,7 @@ TFV5 的消息系统由两部分组成：
 **群聊**：需为群成员。返回「N 人已读」计数（当前成员 ∩ 该消息发送者之外 ∩ 未关闭已读 ∩ **真的读到该消息**；**不返回他人具体水位**）：
 
 计数依据是成员**显式上报**的阅读位置（`message.read`），而不是已读水位：发送
-自己的消息也会把水位抬高（见[已读上报](#已读上报)），那是「自己的未读不该算自己」，
+自己的消息也会把水位抬高（见[已读上报](#已读回执)），那是「自己的未读不该算自己」，
 不等于读过别人的消息。只发过言、没读过该消息的成员不计入。
 
 ```json
@@ -723,7 +754,7 @@ TFV5 的消息系统由两部分组成：
 
 ### 通用约定
 
-- 所有 WebSocket 消息（除心跳外）均经过 AES 加密，封装格式同 [secret 类型 API](main.md#对于-secret-类型)。
+- 以下示例均为封装前的业务对象。加密连接中 `PING`、`PONG` 也走当前 WS 帧格式；握手和业务帧请按[通知文档](notification.md#建立连接)处理，不能直接套用 HTTP 请求信封。参见[登录、ACK、重连和补拉顺序](compatibility.md#手动复核)。
 - 每条消息可携带 `client_mid`（客户端生成的唯一标识），用于去重和发送确认。该字段可选；服务端仅在 `client_mid` 非 `null` 时发送成功或失败 ACK。
 - 服务端对每个用户默认实施 **每秒 10 条**消息的限流。超出限制时返回 `message.ack` 带 `"rate_limited"` 错误。
 
@@ -733,7 +764,7 @@ TFV5 的消息系统由两部分组成：
 
 客户端可发送 PING 以保持连接活跃：
 
-请求（secret 加密后）：
+请求（WS 业务帧）：
 
 ```json
 {
@@ -741,7 +772,7 @@ TFV5 的消息系统由两部分组成：
 }
 ```
 
-响应（secret 加密后）：
+响应（WS 业务帧）：
 
 ```json
 {
@@ -755,7 +786,7 @@ TFV5 的消息系统由两部分组成：
 
 ### 发送文本消息（WebSocket）
 
-请求（secret 加密后）：
+请求（WS 业务帧）：
 
 ```json
 {
@@ -779,7 +810,7 @@ TFV5 的消息系统由两部分组成：
 
 ### 发送文件消息（WebSocket）
 
-请求（secret 加密后）：
+请求（WS 业务帧）：
 
 ```json
 {
@@ -837,6 +868,12 @@ TFV5 的消息系统由两部分组成：
 - `banned` — 账号已被封禁
 
 这些错误只影响当前发送请求，WebSocket 连接仍可继续收发消息。有 `client_mid` 的请求会收到相应的失败 ACK。
+
+---
+
+成功后将本地 `<client_mid>` 和服务端 `<mid>` 关联起来。`sent` 表示发送成功，不代表对方已读。
+
+失败帧不一定有 `mid`，请用 `client_mid` 找到对应的本地消息。尚未建立好友关系时，重发相同内容也不会成功。
 
 ---
 
@@ -923,10 +960,11 @@ TFV5 的消息系统由两部分组成：
         "mid" : <mid>,
         "deleted" : true,
         "deleted_at" : <deleted_at>,
-    "deleted_by" : <operator_uid>,
-    "room_id" : <room_id>,
-    "group_id" : <group_id_or_null>,
-    "room_seq" : <递增后的房间序号>
+        "deleted_by" : <operator_uid>,
+        "room_id" : <room_id>,
+        "group_id" : <group_id_or_null>,
+        "room_seq" : <递增后的房间序号>
+    }
 }
 ```
 
@@ -936,7 +974,7 @@ TFV5 的消息系统由两部分组成：
 
 客户端进入聊天室并看到新消息后，可上报已读水位，服务端会将该回执转发给同账号的其它在线连接（多端已读同步）：
 
-请求（secret 加密后）：
+请求（WS 业务帧）：
 
 ```json
 {
@@ -1027,7 +1065,7 @@ TFV5 的消息系统由两部分组成：
 
 客户端可发送输入状态（"正在输入..."），服务端会广播给聊天室内其他在线成员：
 
-请求（secret 加密后）：
+请求（WS 业务帧）：
 
 ```json
 {
@@ -1061,7 +1099,7 @@ TFV5 的消息系统由两部分组成：
 }
 ```
 
-广播（secret 加密后）：
+广播（WS 业务帧）：
 
 ```json
 {

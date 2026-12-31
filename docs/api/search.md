@@ -2,12 +2,13 @@
 
 **请确保在阅读本文档前阅读了[主文档](main.md)。**
 
-搜索接口均为 secret 类型，请求体需按[主文档](main.md)中的 RSA + AES 方式加密，并要求登录。
+本页的 POST 均为 secret 接口，示例为封装前的业务请求和解封后的响应，省略公共 `token`。用户搜索、群搜索分别受 `search.user`、`search.group` 控制，共用按 UID 的搜索限流（默认每 10 秒 20 次）。业务限流在详细模式下返回 HTTP 429 `RATE_LIMITED`，普通模式下可能只收到时间戳加 `False`。入口限流另见[错误文档](errors.md)。
 
-所有搜索接口都有**按 uid 的内存限流**（默认每 10 秒最多 20 次），超出返回 `{"success": false, "error": "rate_limited"}`（detail_error 模式下为 `RATE_LIMITED`）。
-关键词长度不得小于服务器配置 `min_search_length`（默认 2），过短返回 `search_keyword_too_short`（`VALIDATION_SEARCH_KEYWORD_TOO_SHORT`）。
+`keyword` 建议传字符串，去掉首尾空白后须达到 `min_search_length`（默认 2）。1–18 位 ASCII 数字或带对应前缀的编号不受最短长度限制。`limit` 转为整数后限制在 1–20，无法转换时取 20；群搜索的 `offset` 最小为 0，无法转换时取 0。下文含 `<…>` 的代码块为结构模板。
 
-**UID / GID 关键词不受长度限制。**。
+未命中时，用户搜索返回空数组，群搜索返回空的 `groups`。关键词过短时，详细模式返回 HTTP 400 `VALIDATION_SEARCH_KEYWORD_TOO_SHORT`。
+
+### 用户与群搜索字段
 
 ---
 
@@ -37,7 +38,7 @@
 ```
 
 - 结果中**不包含 email**。
-- 排除封禁用户（`stat == "banned"`）与当前用户自己。
+- 排除封禁用户（`stat == "banned"`）；仅模糊匹配排除自己。
 - 匹配为大小写不敏感的模糊匹配，`%` 与 `_` 会被转义为字面量。
 - **UID 精确查找**：`keyword` 为纯数字或 `U<uid>`（`u` 也可）时，先按 `uid` 精确匹配，
   命中返回该用户（数组只含一项），**不受 `min_search_length` 限制**。
@@ -90,7 +91,33 @@
 - 只返回 `searchable = true` 的群。设为不可搜索后，群不会出现在任何搜索结果里（含 GID 精确查找），
   但通过 GID 直达的 `/group/preview`、邀请与邀请链接仍可正常访问。
 - `join_policy` 语义见 [group.md](group.md) 的 入群机制 ，客户端据此决定展示"加入"/"申请"/"仅邀请"。
-- **GID 精确查找**：`keyword` 为纯数字时，服务端先按 `gid` 精确匹配，命中则只返回该群（`has_more = false`），**不受 `min_search_length` 限制**（GID 可能只有 1 位）。仅在 `offset = 0` 时生效。
+- **GID 精确查找**：仅 `offset = 0` 时优先匹配编号，命中则只返回该群（`has_more = false`）。`G<gid>` 或 `g<gid>` 未命中返回空结果，纯数字未命中继续按群名搜索。`offset > 0` 时按去掉有效编号前缀后的关键词模糊匹配，前缀匹配优先，其次按 gid 升序。
+
+### 群预览
+
+`^ POST /group/preview` 接受整数 `gid`，登录用户无需先入群。与搜索不同，成功体是群对象，不带 `success`；`members` 最多 10 人，角色为 `owner`、`admin` 或 `member`，仅群成员额外收到 `enter_hint`。
+
+```json
+{"gid":<gid>}
+```
+
+HTTP 200（非成员查看）：
+
+```json
+{"gid":<gid>,"groupname":<groupname>,"introduction":<introduction>,"member_count":<member_count>,"is_member":false,"allow_direct_join":true,"require_review":false,"public_messages":false,"essence_enabled":true,"join_policy":"open","searchable":true,"members":[{"uid":<uid>,"username":<username>,"nickname":<nickname>,"role":"owner"}]}
+```
+
+查询不存在的群：
+
+```json
+{"gid":<gid>,"detail_error":true}
+```
+
+HTTP 404：
+
+```json
+{"success":false,"error":"RESOURCE_NOT_FOUND","error_message":"Requested resource was not found"}
+```
 
 ## 兼容说明
 

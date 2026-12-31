@@ -8,7 +8,7 @@
 
 返回体；
 
-```
+```json
 {
     "captcha" : <is_captcha>,
     "captcha_provider" : <captcha_provider>,
@@ -92,7 +92,7 @@
 
 Example:
 
-```
+```json
 {"captcha":false,"captcha_provider":"image","captcha_site_key":"","default_asset_urls":{"logo":"/avatar/get_logo","forum":"/avatar/get_default/forum","user":"/avatar/get_default/user","group":"/avatar/get_default/group"},"email_activate":false,"file_last_time":72,"groups_limit":30,"max_file_size":-1,"max_avatar_size":-1,"user_storage_quota":-1,"max_message_length":10000,"min_group_name_length":1,"max_group_name_length":50,"port_api":7001,"port_tcp":1145,"ice_servers":[{"urls":["stun:stun.epygi.com","stun:stun.fitauto.ru"]}],"server_name":"TouchFish","single_group_max_people":200}
 ```
 
@@ -158,4 +158,23 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 
 `max_request_message_length` 为好友/入群申请留言的最大长度（默认 200）。
 `min_search_length` 为搜索关键词的最小长度（默认 2）。
+
+## 功能开关和客户端能力
+
+例如 `GET /info` 返回体中有这样一段：
+
+```json
+{
+    "features" : {
+        "files" : {
+            "avatar" : true
+        }
+    },
+    "max_avatar_size" : 1048576
+}
+```
+
+这表示服务端允许[上传头像](avatar.md)，解码后的上限为 1 MiB。你仍然需要是群管理员才能修改群头像。
+
+再比如[同步消息](message.md#断线恢复示例)时用到的 `capabilities`，是**客户端在每次查询时**告诉服务端自己能处理哪些数据，不能当成 `/info` 中的开关，更不会让服务器为这条 WebSocket 连接订阅新的推送。
 

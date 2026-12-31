@@ -12,6 +12,8 @@
 
 ## 文档目录
 
+- [avatar.md](avatar.md) 用户、群聊、论坛头像和服务器标志相关 API
+- [operations.md](operations.md) 公告、工单和处罚相关 API
 - [auth.md](auth.md) 账号相关 API
 - [forum.md](forum.md) 论坛相关 API
 - [info.md](info.md) 服务器信息 API
@@ -24,6 +26,9 @@
 - [sticker.md](sticker.md) 表情包相关（为什么要单开呢？我也不知道） API
 - [errors.md](errors.md) 错误码、详细错误响应与兼容规则
 - [jwt_keys.md](../jwt_keys.md) JWT 签名密钥、JWKS / Discovery 与外部平台接入（运维与安全）
+
+- [inventory.md](inventory.md) 按路径或推送类型查找接口
+- [compatibility.md](compatibility.md) 双端版本差异与兼容说明
 
 ## 文档约定
 
@@ -40,7 +45,7 @@
 
 对于约定 2 中如何上传请求体，详见[API类型和对应请求方法](#api-类型和对应请求方法)。
 
-约定 3：API 中 `<uid>` 表示填入用户编码的占位符，`<fid>` 表示填入论坛编码的占位符，`<gid>` 表示填入群聊编码的占位符，`<aid>` 表示填入公告编码的占位符。
+约定 3：`<access_token>`、`<refresh_token>` 分别表示登录或刷新后取得的访问令牌和刷新令牌。API 中 `<uid>` 表示填入用户编码的占位符，`<fid>` 表示填入论坛编码的占位符，`<gid>` 表示填入群聊编码的占位符，`<aid>` 表示填入公告编码的占位符。
 
 ## 获取服务器的 RSA 公钥
 
@@ -65,6 +70,8 @@
 ## API 类型和对应请求方法
 
 TFV5 API 分为两类：secret 和 public。
+
+> 下文及各分册的 JSON 结构中，`<...>` 代表应填入的值，竖线 `|` 表示任选其一，`...` 表示省略的字段或数组元素。标有“示例”的请求体给出了具体值；请将示例中的 token 和编号换成自己的。
 
 约定4：TFV5 API 文档中，secret 请求类型一般为 POST，public 请求类型一般为 GET。
 
@@ -93,7 +100,6 @@ WebSocket 使用[独立握手和帧格式](notification.md#建立连接)。
 （至于现在要不要关心量子安全不如去问 Anthropic）
 
 以 `POST /auth/validate` 为例，外层 JSON 如下。
-
 
 示例时间戳仅用于说明格式。
 
@@ -162,14 +168,16 @@ os.urandom(32)
 
 > **破坏性变更**：不再接受请求体中的 `uid` + `password` 直接认证，也不再支持旧版 JWT（无 `sid` 的旧 token）以及外部 JWT 直接作为 bearer。旧版认证已完全移除，请求体里的 `uid`、`password` 字段（凭据类接口除外）不再参与身份认证。
 
-1. **登录**：调用 `/auth/login`，请求体携带 `uid`、`password`（可选 `device_id`、`device_name`、`platform`）：
+1. **登录**：调用 `/auth/login`，请求体携带 `uid`、`password`（可选 `device_id`、`device_name`、`platform`）。需要兼容 v5.5.3 时保留 `jwt: true`，否则旧服可能只返回布尔值。`detail_error` 只选择错误格式。
 
    ```json
    {
-       "uid": 0,
-       "password": "xxx",
-       "device_id": "device-uuid",
-       "device_name": "My Device",
+       "uid": <uid>,
+       "password": <password>,
+       "jwt": true,
+       "detail_error": true,
+       "device_id": <device_id>,
+       "device_name": <device_name>,
        "platform": 0
    }
    ```
@@ -178,56 +186,38 @@ os.urandom(32)
 
    ```json
    {
-       "token": "<access_jwt>",
-       "refresh_token": "<refresh_token>",
-       "expires_in": 3600,
-       "refresh_expires_in": 604800,
-       "expires_at": 1788748172
+       "token": <access_token>,
+       "refresh_token": <refresh_token>,
+       "expires_in": <access_seconds>,
+       "refresh_expires_in": <refresh_seconds>,
+       "expires_at": <expires_at>
    }
    ```
 
    - `token` 为短期 access token，用于业务请求与 WebSocket 鉴权；`refresh_token` 用于 `/auth/refresh` 轮换会话。
    - 若达到该用户的最大会话数（服务器配置 `jwt_max_per_user`），最早会话会被自动吊销，返回中附带 `revoked_oldest: true`。
-   - 凭据错误返回 `{"error": "auth_failed"}`；达到上限且无法替换旧会话返回 `{"error": "token_limit_reached"}`。
+   - 示例中的详细模式下，凭据错误为 HTTP 401 `AUTH_FAILED`，会话满且无法替换为 HTTP 403 `AUTH_TOKEN_LIMIT_REACHED`。普通模式可能只返回时间戳加 `False`。见[错误规则](errors.md)与[登录和刷新](auth.md#登录和刷新)。
 
 2. **请求携带 token**：所有需要认证的 secret API，请求体中携带 `token` 字段：
 
    ```json
    {
-       "token": "<access_jwt>",
-       ...
+       "token": <access_token>
    }
    ```
 
-   未携带 token 的请求视为未认证；token 无效或过期时返回 `{"error": "token_expired"}`；token 所属会话被登录上限挤掉时返回 `{"error": "session_replaced"}`，被其他设备登出时返回 `{"error": "session_revoked"}`，被管理员强制下线时返回 `{"error": "session_terminated"}`。
+   若需区分失败原因，在每次请求里加 `"detail_error": true`。缺少认证信息时可收到 `AUTH_NOT_AUTHENTICATED`，令牌失效时可收到 `AUTH_TOKEN_EXPIRED`；会话被替换、被其他设备登出、被管理员强制下线的详细码见[会话错误表](auth.md#登录和刷新)。不要依赖普通模式能返回 JSON 错误对象。
 
 3. **会话探活**：`POST /auth/validate`（加密，携带 token）返回 `{"valid": true, "uid": 0, "stat": "root"}`，用于客户端启动时恢复会话。
 
-4. **吊销**：用户修改密码、被封禁或删除时，已签发的全部 JWT 立即失效（`auth_version` 计数），客户端将收到 `{"error": "token_expired"}` 并需要重新登录。单台设备可随时通过 `/auth/sessions/revoke` 单独吊销（见下文"设备管理"）；被吊销的设备会收到 `session_revoked`（被其他设备登出）、`session_replaced`（被登录上限挤掉）或 `session_terminated`（被管理员强制下线），便于客户端提示具体原因。
+4. **吊销**：改密、封禁或删除账号会使旧凭据失效。单台设备可通过 `/auth/sessions/revoke` 单独吊销。按明确的会话错误提示用户；单次网络中断不代表会话被吊销。
 
 5. **会话数量**：服务器配置 `jwt_max_per_user`（默认 5）限制每用户可同时持有的会话数量；`jwt_expires_seconds`（access token 有效期）与 `jwt_refresh_expires_seconds`（会话/refresh 有效期）均可通过 `/auth/server_settings/update` 修改。
 
 6. **设备（Token）管理**：签发时服务器会记录来源 IP 与 User-Agent。
 
-   - `POST /auth/tokens/list`（需认证）列出当前用户的全部活跃 token：
-
-     ```json
-     {
-         "tokens": [
-             {
-                 "jti": "<jti>",
-                 "issued_at": 1788748172,
-                 "expires_at": 1789352972,
-                 "ip": "1.2.3.4",
-                 "ua": "Mozilla/5.0 ...",
-                 "is_current": true
-             }
-         ],
-         "max_per_user": 5
-     }
-     ```
-
-   - `POST /auth/tokens/revoke`（需认证），请求体 `{"jti": "<jti>"}` 移除指定 token：该 token 立即失效（后续请求返回 `{"error": "token_expired"}`），且其已建立的 WebSocket 连接会被主动断开（即"踢出设备"）。不能移除当前请求所用的 token（返回 `{"error": "current_token"}`）。
+   - 新接入请用[会话和设备](auth.md#会话和设备)中的 `/auth/sessions/list` 和 `/auth/sessions/revoke`。
+   - 兼容接口 `POST /auth/tokens/list` 返回相同的 `tokens` 与 `sessions` 数组，每行的 `jti` 是 `session_id` 的别名。`POST /auth/tokens/revoke` 优先读 `session_id`，再读 `jti`，吊销的是整个会话。不能吊销当前会话：内部错误为 `current_session`，当前详细模式为 HTTP 500 `SERVER_ERROR`（`error_message` 为 `current_session`），普通模式为时间戳加 `False`。
 
 ### 对于 secret 类型 API 的返回值
 
@@ -250,7 +240,7 @@ os.urandom(32)
 
 响应仍为：
 
-```
+```json
 {
     "iv" : <iv>,
     "content": <content>
@@ -261,9 +251,8 @@ os.urandom(32)
 
 服务器还会用这个 iv 和请求体中的 AES key 加密 API 文档中规定的返回体的字符串格式，生成的 Bytes **用 Base64 编码后再用 UTF-8 解码成字符串，传入 `<content>`**。
 
-
 ## 限流
 
 服务器对每个用户的请求进行限流，超出配置的请求数时返回 HTTP 429。
 
-服务端能处理请求信封时，按请求版本加密返回 `{"success": false, "error": "rate_limited"}`。V2 响应的 AAD 为 `TFHTTP2:response:429`。无法处理信封时可能直接返回文本 `Too Many Requests`。请遵循 `Retry-After` 响应头指示的等待时间。
+服务端能处理请求信封时，按请求版本加密返回 `{"success": false, "error": "rate_limited"}`。V2 响应的 AAD 为 `TFHTTP2:response:429`。无法处理信封时可能直接返回文本 `Too Many Requests`。请遵循 `Retry-After` 响应头指示的等待时间（当前为 60 秒）；如果代理没有转发该响应头，请逐渐延长重试间隔。

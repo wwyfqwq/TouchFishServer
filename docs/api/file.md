@@ -8,8 +8,8 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 - 哈希：上传时对文件内容计算 SHA256，相同内容的文件共享同一物理存储。
 - 引用计数 (`ref_count`)：文件的总保留引用数，包括有效的用户所有权引用，以及聊天消息、论坛帖子等内容引用。
-- 上传用户计数 (`upload_user_count`)：拥有该文件有效所有权的用户数，仅统计所有权，不包含聊天或论坛内容引用。用户主动删除所有权时，仍有内容引用的文件会被保留。
-- 初始上传者 (`sender`)：首次将该哈希登记到服务器的用户。后续其他用户上传相同内容时共享物理文件，但不会改变 `sender`。
+- 上传用户计数 (`upload_user_count`)：拥有该文件有效所有权的用户数，不包含聊天或论坛内容引用。手动释放最后一份所有权会触发文件清理。
+- `sender` 是已废弃的兼容字段，不能用于判断当前文件所有权；查看上传者请使用管理员明细接口。
 - 存储配额 (`user_storage_quota`)：每个用户的存储空间上限，单位为字节。`-1` 表示不限。
 
 ## 公开 API
@@ -42,19 +42,19 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 - `GET /file/get_file_info/<hashes>` 获取文件基本信息。
 
-无需加密。返回体：
+无需加密。哈希格式错误或查不到元数据时返回 `{}`。`file_type` 为类型标识，非图片可回退到文件扩展名，并非 MIME。返回体：
 
 ```json
 {
-    "sender" : <sender_uid>,
     "file_name" : <file_name>,
     "filename" : <file_name>,
-    "send_time" : <send_time>,
+    "send_time" : <send_time_or_null>,
     "hash" : <hash>,
-    "ref_count" : <ref_count>,
-    "last_ref_time" : <last_ref_time>,
+    "state" : <state>,
+    "deleted_by" : <deleted_by_or_null>,
+    "can_adopt" : <bool>,
     "size" : <size>,
-    "mime_type" : <mime_type>,
+    "file_type" : <file_type>,
     "extension" : <extension>,
     "upload_user_count" : <upload_user_count>,
     "download_url" : "/file/get_file/<hash>",
@@ -99,10 +99,15 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
         "file_name" : <file_name>,
         "filename" : <file_name>,
         "size" : <size>,
-        "mime_type" : <mime_type>,
+        "file_type" : <file_type>,
         "extension" : <extension>,
         "download_url" : "/file/get_file/<hash>",
-        "send_time" : <send_time>
+        "send_time" : <send_time>,
+        "width" : <width_or_null>,
+        "height" : <height_or_null>,
+        "blurhash" : <blurhash_or_null>,
+        "has_thumb" : <bool>,
+        "thumb_url" : <thumb_url_or_null>
     }
 }
 ```
@@ -120,16 +125,49 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 `max_request_body_size` 显式覆盖。更大的文件请走 `/file/chunked_upload`
 （单块 ≤10MiB，整文件 ≤200MiB）。
 
-被拒时返回 JSON 错误对象（而不是 bool 接口的纯文本 `"<时间戳>False"`，后者不是合法 JSON）——**仅当请求声明了 `detail_error: true`**，未声明时按[错误文档](errors.md)继续回纯文本：
+普通上传、分块、秒传和转存均须登录并启用 `files.upload`。下列示例省略公共 `token`。`detail_error: true` 时，普通上传的业务错误包括 `AUTH_FAILED`、`VALIDATION_INVALID_REQUEST`、`RESOURCE_USER_BANNED`、`FILE_STORAGE_QUOTA_EXCEEDED` 和 `FILE_UPLOAD_FAILED`。未启用详细模式时，含错误的业务对象通常变为时间戳加 `False`，不要直接当 JSON 读。入口层拒绝超大请求是另一种情形，见[错误文档](errors.md)。
+
+例如额度足够但 `file_b64` 不是合法 Base64：
 
 ```json
-{
-    "success" : false,
-    "error" : "auth_failed" | "invalid_request" | "banned" | "Storage quota exceeded" | "upload_failed"
-}
+{"filename":"sample.txt","file_b64":"%%%","detail_error":true}
 ```
 
-`detail_error` 模式下为规范化错误码（`AUTH_FAILED` / `VALIDATION_INVALID_REQUEST` / `RESOURCE_USER_BANNED` / `FILE_STORAGE_QUOTA_EXCEEDED` / `FILE_UPLOAD_FAILED`）。
+HTTP 400：
+
+```json
+{"success":false,"error":"VALIDATION_INVALID_REQUEST","error_message":"Request parameters are invalid"}
+```
+
+#### 分块上传
+
+`^ POST /file/chunked_upload` 使用从零开始的整数 `chunk_index`，要求 `0 ≤ chunk_index < chunk_total ≤ 200`。每块独立编码为标准 Base64。文件名、块数和可选的整文件 SHA-256 `expected_hash` 应保持一致；仍受文件大小及用户额度限制。
+
+假设允许 `.txt`，两块中的第一块：
+
+```json
+{"filename":"sample.txt","chunk_index":0,"chunk_total":2,"chunk_data":"YWJj"}
+```
+
+HTTP 200（尚未合并）：
+
+```json
+{"success":true,"file_id":<file_id>}
+```
+
+当前实现每次收到第 0 块都会新建 `file_id`，不能通过指定相同 ID 保证首块重试幂等。后续块必须携带返回的 `file_id`。最后一块触发合并；成功返回 `success`、`file_hash`、`hash`、`verified`、`download_url`、`info_url`、`file`，不再是中间块响应。未提供 `expected_hash` 时 `verified` 为 `false`，不表示上传失败。
+
+第二块漏传 ID：
+
+```json
+{"filename":"sample.txt","chunk_index":1,"chunk_total":2,"chunk_data":"ZA==","detail_error":true}
+```
+
+HTTP 400：
+
+```json
+{"success":false,"error":"FILE_MISSING_FILE_ID","error_message":"file_id is required"}
+```
 
 ### 秒传
 
@@ -149,7 +187,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 服务端会依次检查用户身份、封禁状态、文件名和扩展名、哈希格式，以及文件是否已在本地或对象存储中存在。文件不存在时不会报错，而是返回 `instant: false`，调用方应改用普通上传或分块上传。
 
-文件已存在并成功登记时返回：
+文件已存在并成功登记时返回（`file` 同普通上传，以下仅列部分字段）：
 
 ```json
 {
@@ -163,7 +201,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
         "hash": "<sha256>",
         "file_name": "example.png",
         "size": 1024,
-        "mime_type": "image/png",
+        "file_type": "png",
         "extension": ".png"
     }
 }
@@ -178,7 +216,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 }
 ```
 
-可能的详细错误包括：`AUTH_FAILED`、`AUTH_INVALID_PASSWORD`、`RESOURCE_USER_NOT_FOUND`、`RESOURCE_USER_BANNED`、`VALIDATION_INVALID_FILENAME`、`VALIDATION_EXTENSION_NOT_ALLOWED`、`VALIDATION_INVALID_FILE_HASH`、`FILE_STORAGE_QUOTA_EXCEEDED`、`VALIDATION_MISSING_PARAMETER` 和 `SERVER_ERROR`。详细错误格式参见[错误码文档](errors.md)。
+可能的详细错误包括：`AUTH_FAILED`、`AUTH_INVALID_PASSWORD`、`RESOURCE_USER_NOT_FOUND`、`RESOURCE_USER_BANNED`、`VALIDATION_INVALID_FILENAME`、`VALIDATION_EXTENSION_NOT_ALLOWED`、`FILE_INVALID_HASH`、`FILE_TOO_LARGE`、`FILE_STORAGE_QUOTA_EXCEEDED`、`VALIDATION_MISSING_PARAMETER` 和 `SERVER_ERROR`。详细错误格式参见[错误码文档](errors.md)。
 
 ### 查看用户文件
 
@@ -240,9 +278,7 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 删除行为：
 - 将用户与该文件的关联标记为无效（不再计入存储额度）
 - 移除一条有效所有权引用，同时减少该文件的 `upload_user_count` 和 `ref_count`
-- 若 `upload_user_count` 和 `ref_count` 均降为 0，文件可从服务器磁盘移除
-- 聊天消息或论坛帖子仍引用文件时，即使用户删除个人所有权，物理文件仍会保留
-- 若删除者是该哈希的初始上传者，已有消息和附件引用仍可保留物理文件，但不能再从消息创建新的文件转发；其他用户即使仍拥有相同哈希，也不会取代初始上传者身份
+- 手动删除以剩余有效上传者为准，不要求内容引用数为零。仍有其他上传者则保留；最后一名上传者放弃所有权后，即使帖子或消息仍引用文件，也会触发物理清理。
 
 ### 消息文件转发约束
 
@@ -250,13 +286,11 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 - 普通发送文件时，发送者必须在 `user_file` 中拥有该哈希的有效记录。
 - 转发已有文件消息时，服务端根据来源消息读取文件哈希，只要求该哈希**存在任一有效 `user_file` 记录**（`acquire_forward_reference`），不要求转发者是所有者，也不存在 `file.sender` 字段。
-- 初始上传者删除文件后，只要还有其他用户持有该哈希的有效所有权，转发仍可成功；仅当所有所有权都被释放时，转发才会返回 `file_unavailable`。
-- 校验所有权与增加 `ref_count` 在同一个数据库锁与事务中完成。
-- 已经发送或转发成功的历史消息引用不会因为上传者随后删除所有权而被撤销，但文件是否继续存在由上传者决定，不由引用决定。
+- 初始上传者删除文件后，只要还有其他用户持有该哈希的有效所有权，转发仍可成功。文件不可用时，详细模式返回 HTTP 404 `FILE_UNAVAILABLE`。历史消息仍存在不代表附件仍可下载。
 
 ### 减少引用
 
-- `^ POST /file/dereference_file` 减少文件引用计数。
+- `^ POST /file/dereference_file` 旧版入口，当前等价于 `/file/delete_file`，会释放调用者的文件所有权。不要把它当作撤销一条消息引用的接口。
 
 请求体：
 
@@ -296,9 +330,9 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 
 行为：
 
-- 写入 `user_file` 并登记为 uploader，文件计入调用者的存储配额（超额返回 `quota_exceeded`）。
-- 转存后自己成为该文件的上传者，其他人删除不会再销毁它。
-- 文件已被销毁时返回 `{"success": false, "error": "file_unavailable"}`。
+- 写入 `user_file` 并登记为 uploader，文件计入调用者的存储配额。已持有时成功体额外含 `already_owned: true`。转存超额的内部值 `quota_exceeded` 尚未登记；当前详细模式为 HTTP 500 `SERVER_ERROR`，`error_message` 为 `quota_exceeded`，不同于普通上传的 507。
+- 转存后自己成为该文件的上传者，其他人放弃所有权不会再销毁它。
+- 文件已被销毁时，详细模式为 HTTP 404 `FILE_UNAVAILABLE`；普通模式返回时间戳加 `False`。
 
 > 生命周期：**所有上传者都放弃所有权时，文件立刻销毁**。
 >
@@ -360,7 +394,11 @@ TFV5 的文件存储系统基于哈希去重和用户配额管理。同一文件
 }
 ```
 
-返回体（成功时直接返回对象；失败时返回 `{"success": false, "error": "..."}`）：
+这是[接口索引](inventory.md)中的 **B 类开发入口**，不能假定旧服支持。旧服可继续展示 `/file/admin_get_all_files` 的已有字段；未取到明细不代表引用数为零。`hash` 必填，为 64 位十六进制字符串。`source_id` 始终是字符串，`referrer_uid` 可为 `null`。成功时直接返回对象，不带 `success`。详细模式下非法哈希为 HTTP 400 `VALIDATION_INVALID_REQUEST`，不存在为 404 `RESOURCE_NOT_FOUND`，普通模式下业务失败为时间戳加 `False`。
+
+管理员传入 `hash` 查询文件，普通用户即使拥有文件也没有管理权限，详细模式返回 HTTP 403 `PERMISSION_DENIED`。
+
+完整字段模板：
 
 ```json
 {

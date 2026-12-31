@@ -29,8 +29,8 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 | --- | --- | --- | --- |
 | `open` | 允许自由加入 | 直接入群 | 直接入群 |
 | `approval` | 允许审批加入 | 提交申请，管理员审批 | 提交申请（管理员邀请直接入群） |
-| `invite` | 仅允许邀请 | 拒绝（`forbidden`） | 直接入群 |
-| `admin_invite` | 仅允许管理员邀请 | 拒绝（`forbidden`） | 仅群主/管理员可邀请，直接入群 |
+| `invite` | 仅允许邀请 | 拒绝（详细模式 `PERMISSION_DENIED`） | 直接入群 |
+| `admin_invite` | 仅允许管理员邀请 | 拒绝（详细模式 `PERMISSION_DENIED`） | 仅群主/管理员可邀请，直接入群 |
 
 `allow_direct_join` / `require_review` 保留为**兼容**，由 `join_policy` 唯一决定：
 
@@ -68,14 +68,14 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 - `<groupname>`（必填）是群名称。
 - `<introduction>`（可选，默认 `""`）是群简介。
 - `<enter_hint>`（可选，默认 `""`）是入群欢迎语，显示在聊天界面。
-- `<join_policy>`（可选，默认 `approval`）入群策略，取值见「入群机制」。非法值返回 `invalid_request`。
+- `<join_policy>`（可选，默认 `approval`）入群策略，取值见「入群机制」。非法值在详细模式下返回 `VALIDATION_INVALID_REQUEST`。
 - `<searchable>`（可选，默认 `true`）是否可被搜索到。
 - 兼容：仍接受旧的 `allow_direct_join` / `require_review`。只给这两个字段时按上表反推策略；
   两者都不给时使用新默认策略 `approval`（**不是**旧默认的 `admin_invite`）。
 
-返回：创建成功返回 `{"gid": <gid>}`；失败返回 JSON 错误对象 `{"success": false, "error": "<错误码>"}`
-（**仅当请求声明了 `detail_error: true`**，未声明时按[错误文档](errors.md)回 bool 接口的纯文本；
-`invalid_request` / `auth_failed` / `banned` / `unavailable`，`detail_error` 模式下为规范化错误码）。
+创建需启用 `chat.group_create`。下文示例省略公共 `token`，展示封装前的请求和解封后的响应。普通模式下含错误的业务对象通常变为时间戳加 `False`；详细模式下创建失败可见 `VALIDATION_INVALID_REQUEST`、`AUTH_FAILED`、`RESOURCE_USER_BANNED` 或 `RESOURCE_UNAVAILABLE`，见[错误文档](errors.md)。
+
+成功时直接返回 `gid`，没有 `success` 字段。传入不支持的策略时，详细模式返回 HTTP 400 `VALIDATION_INVALID_REQUEST`。
 
 创建者自动成为群主（owner）和第一个成员。群组数量受 `groups_limit` 服务器配置限制。
 
@@ -121,7 +121,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
     "join_policy" : <join_policy>,
     "searchable" : <true_or_false>,
     "members" : [
-        { "uid" : <uid>, "username" : <username>, "role" : "owner" | "admin" | "member" }
+        { "uid" : <uid>, "username" : <username>, "nickname" : <nickname>, "role" : "owner" | "admin" | "member" }
     ]
 }
 ```
@@ -157,7 +157,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 }
 ```
 
-需要操作者为该群成员（`not_group_member` 否则）。群内任意成员均可读取完整设置（用于客户端展示/权限判断）；修改设置见下方「群设置（更新）」，仅群主可操作。
+群内任意成员均可读取完整设置（用于客户端展示/权限判断），非成员在详细模式下收到 HTTP 403 `PERMISSION_NOT_GROUP_MEMBER`。修改设置的权限见下方。
 
 返回体：
 
@@ -200,7 +200,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 }
 ```
 
-以上字段均为可选，只更新传入的字段。仅群主（`is_admin == 2`）可操作。
+`gid` 必填，另须传入至少一个可更新字段。需要开启 `chat.group_manage`。群主可改全部设置，管理员只能修改 `groupname`；管理员同时提交其他设置会导致整次更新失败。
 
 - `join_policy` 非法值直接返回失败（不会部分写入），并同步派生 `allow_direct_join` / `require_review`。
 - `searchable` 只影响能否被搜索，不影响已有的邀请、GID 直达与群资料访问。
@@ -235,6 +235,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
         {
             "uid" : <uid>,
             "username" : <username>,
+            "nickname" : <nickname>,
             "role" : "owner" | "admin" | "member"
         }
     ],
@@ -265,17 +266,17 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 }
 ```
 
-需要群 `join_policy` 为 `open` 或 `approval`；`invite` / `admin_invite` 一律返回 `forbidden`。
+需要群 `join_policy` 为 `open` 或 `approval`；`invite` / `admin_invite` 一律返回 `PERMISSION_DENIED`（详细模式）。
 
 `<request_message>`（可选）为申请留言，长度上限为服务器配置 `max_request_message_length`（默认 200），
-超长返回 `request_message_too_long`。重复申请时只更新最新留言与时间，不新增申请记录。
+超长在详细模式下返回 `VALIDATION_REQUEST_MESSAGE_TOO_LONG`。重复申请时只更新最新留言与时间，不新增申请记录。
 
 返回：
 - `join_policy = open`：直接加入成功返回 `{"pending": false}`。
 - `join_policy = approval`：创建入群申请，返回 `{"rid": <rid>, "pending": true}`。群主和所有管理员会收到 `group.join.request` 通知（通知 meta 携带 `message`）。
-- 失败返回 JSON 错误对象 `{"success": false, "error": "<错误码>"}`（**仅当请求声明了 `detail_error: true`**，未声明时按[错误文档](errors.md)回 bool 接口的纯文本）：`auth_failed` / `banned` / `not_found`（群不存在）/
-  `conflict`（已在群内、群人数已满）/ `unavailable`（写入失败）/ `forbidden`（该群当前不接受直接加入）/ `request_message_too_long`，
-  `detail_error` 模式下为规范化错误码。
+- 详细模式：`AUTH_FAILED`、`VALIDATION_INVALID_REQUEST`、`RESOURCE_USER_BANNED`、`RESOURCE_NOT_FOUND`（群不存在）、`CONFLICT`（已在群内或申请时已满）、`RESOURCE_UNAVAILABLE`（写入失败）、`PERMISSION_DENIED`（不接受直接加入）、`VALIDATION_REQUEST_MESSAGE_TOO_LONG`。普通模式不保证收到 JSON。
+
+需启用 `chat.group_join`。`pending: true` 只表示已提交申请，不代表已入群。
 
 ---
 
@@ -299,7 +300,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 免审直入路径不使用该字段。重复邀请同样只更新最新留言与时间。
 
 返回：
-- `join_policy = admin_invite` 且邀请者不是群主/管理员：`forbidden`。
+- `join_policy = admin_invite` 且邀请者不是群主/管理员：`PERMISSION_DENIED`（详细模式）。
 - `join_policy = approval` 且邀请者是普通成员：创建入群申请，返回 `{"rid": <rid>, "pending": true}`。
   群主和所有管理员会收到 `group.join.request` 通知，被邀请者也会收到 `group.invited.pending` 通知。
 - 其余情况（`open` / `invite` / `admin_invite` 的管理员邀请 / `approval` 的管理员邀请）：被邀请者直接加入，
@@ -361,7 +362,29 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 
 `approved = true` 通过申请，申请人加入群聊并收到 `group.join.approved` 通知。`approved = false` 拒绝申请。
 
-返回：操作成功返回时间戳加 `True`，失败返回时间戳加 `False`。
+`rid` 是申请编号，不是群号。请显式传布尔值 `approved`，省略时按拒绝处理。以下为群管理员批准 81 号申请：
+
+```json
+{"rid":81,"approved":true,"detail_error":true}
+```
+
+HTTP 200，成功体是 JSON，不是时间戳加 `True`。拒绝成功时 `status` 为 `rejected`。
+
+```json
+{"success":true,"status":"approved"}
+```
+
+另一位管理员尝试处理同一条已批准记录：
+
+```json
+{"rid":81,"approved":false,"detail_error":true}
+```
+
+HTTP 409，`status` 表示已生效的决定，客户端应移除待处理项。找不到记录、无管理权限则分别为 404 `RESOURCE_NOT_FOUND`、403 `PERMISSION_DENIED`。
+
+```json
+{"success":false,"error":"GROUP_JOIN_REQUEST_ALREADY_HANDLED","status":"approved","error_message":"Join request has already been handled"}
+```
 
 ---
 
@@ -438,6 +461,22 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 仅当前群主（`is_admin == 2`）可操作。`<new_owner_uid>` 必须为群成员。
 
 返回：成功返回时间戳加 `True`，失败返回时间戳加 `False`。成功时新群主收到 `group.owner.transferred` 通知。
+
+---
+
+### 退出群聊
+
+- `^ POST /group/leave` 退出已加入的群聊。
+
+请求体：
+
+```json
+{
+    "gid" : <gid>
+}
+```
+
+返回：是否成功（bool）。群主不能直接退出，请先转让群主或解散群聊。
 
 ---
 
@@ -534,6 +573,28 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 
 ---
 
+### 修改群昵称
+
+- `^ POST /group/set_nickname` 修改群内显示的昵称。
+
+请求体示例：
+
+```json
+{
+    "gid" : <gid>,
+    "nickname" : <nickname>
+}
+```
+
+这是[接口索引](inventory.md)中的 **B 类开发入口**，由 `chat.group_chat` 控制。`gid` 和 `target_uid` 用整数，后者省略时修改自己。双方都必须是群成员。群主可修改管理员及普通成员，管理员只能代改普通成员，不能代改同级。
+
+`nickname` 是字符串，去掉首尾空白后最多 20 个字符，不能含有换行符、回车符或制表符。**省略或传空字符串都会清除群昵称**，不会修改账号的用户名。
+
+成功时 HTTP 200，正文为 `<timestamp>True`。字段校验不通过时 HTTP 200，正文为纯文本 `<timestamp>False`，不是 JSON 布尔值。处理函数直接返回的 bool 不因 `detail_error` 而改变；认证和功能开关在进入处理函数前可能返回其他错误。成功后可重新查询 `/group/members` 或 `/group/preview` 的 `members[].nickname`；空字符串或旧服缺少此字段时回退到 `username`。旧服无修改入口时隐藏编辑功能。
+
+---
+
+
 ## 通知事件类型
 
 群聊相关的事件通知（参见[通知文档](notification.md)）：
@@ -557,13 +618,10 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 
 ### 群头像
 
-群头像的上传和获取与其他头像系统一致，参见[主文档](main.md)中头像相关说明。
+- `* GET /avatar/get_avatar/group/<gid>` 获取群头像。
+- `^ POST /avatar/upload_group_avatar` 更换群头像（群主、管理员）。
 
-群头像上传接口：`^ POST /avatar/upload_group_avatar`，请求体 `{"gid": <gid>, "pic": <pic_base64>}`。需要操作者为管理员或群主。
-
-群头像获取：`GET /avatar/get_avatar/group/<gid>`。
-
----
+上传示例、大小限制和默认头像的处理见[头像文档](avatar.md)。
 
 ### 添加群精华
 
@@ -572,7 +630,7 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 ```json
 {
     "gid" : <gid>,
-    "mid" : <mid>,
+    "mid" : <mid>
 }
 ```
 
@@ -580,9 +638,50 @@ TFV5 群聊系统支持创建群组、成员管理、管理员管理、入群审
 
 ---
 
+### 查询群精华消息
+
+- `^ POST /group/query_essence` 查看群内的精华消息（仅群成员）。
+
+请求体示例：
+
+```json
+{
+    "gid" : 12
+}
+```
+
+返回体示例（已经开启精华功能，但尚未添加精华消息）：
+
+```json
+{
+    "essence" : [],
+    "essence_enabled" : true,
+    "messages" : []
+}
+```
+
+`essence` 为消息编号列表，`messages` 为对应的[消息对象](message.md)列表。已撤回的消息会被过滤。是否开启精华功能应看 `essence_enabled`，不能根据数组是否为空判断。
+
+不是该群成员时详细模式返回 HTTP 403 `PERMISSION_NOT_GROUP_MEMBER`。
+
+---
+
 ### 移除群精华
 
-同上。
+- `^ POST /group/remove_essence` 将一条消息移出精华列表。
+
+请求体：
+
+```json
+{
+    "gid" : <gid>,
+    "mid" : <mid>
+}
+```
+
+`<mid>` 是要移除的**消息编号**。需具备群管理权限，受 `chat.group_manage` 开关控制。
+
+返回：是否成功（bool）。成功时发出 `group.essence.remove` 临时通知。移出精华不会删除原消息。
 
 ---
 

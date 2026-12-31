@@ -28,17 +28,25 @@ TFV5 的好友系统基于申请-审核机制：一方发起好友申请后，�
 ```
 
 其中 `<added_uid>` 是被添加用户的 uid，`<req_word>`（可选）是申请留言，
-长度上限为服务器配置 `max_request_message_length`（默认 200），超长返回 `request_message_too_long`。
+去除首尾空白后按服务器配置 `max_request_message_length` 限制长度（默认 200，非正数不检查），超长时详细模式返回 `VALIDATION_REQUEST_MESSAGE_TOO_LONG`。
 留言会保存在关系记录中并随申请展示给接收方。
 
 返回：申请结果仍按 bool 约定返回——成功返回时间戳加 `True`，被拒（如已成为好友）返回时间戳加 `False`。
 
-失败特例（**仅当请求声明了 `detail_error: true`**，未声明时按[错误文档](errors.md)回 bool 接口的纯文本；
-`detail_error` 模式下为规范化错误码）：
-- 对方已拉黑你：`{"success": false, "error": "friend_blocked"}`（`FRIEND_BLOCKED`）；
-- 鉴权失败：`{"success": false, "error": "auth_failed"}`；
-- 目标用户不存在：`{"success": false, "error": "not_found"}`；
-- 申请留言超长：`{"success": false, "error": "request_message_too_long"}`。
+`chat.friend_request` 需开启。申请接口在详细模式下可返回 HTTP 401 `AUTH_FAILED`、404 `RESOURCE_NOT_FOUND`、400 `VALIDATION_REQUEST_MESSAGE_TOO_LONG` 或 403 `FRIEND_BLOCKED`。普通模式下业务错误按[错误文档](errors.md)转为时间戳加 `False`；已是好友等直接返回 bool 的分支即使请求详细模式也不转换为错误对象。
+
+例：任一方已拉黑另一方。以下 POST 示例省略公共 `token`，只展示业务体。
+
+```json
+{"added":34,"detail_error":true}
+```
+
+HTTP 403（不能据此判定拉黑方向）：
+
+```json
+{"success":false,"error":"FRIEND_BLOCKED","error_message":"This user is not accepting friend requests"}
+```
+
 成功且为新申请（含翻转）时会向对方推送 `friend.request` 事件（参见[通知文档](notification.md)，meta 含 `message`）。
 
 ---
@@ -133,9 +141,19 @@ TFV5 的好友系统基于申请-审核机制：一方发起好友申请后，�
 }
 ```
 
-拉黑是双向共用一个 `friendship` 行，申请失败时只回 `friend_blocked`，分不清是谁拉黑了谁；
-资料页用 `blocked_by_me` 决定显示「拉黑」还是「解除拉黑」。目标不存在或 uid 非法返回
-`{"success": false, "error": "invalid_request"}`。
+拉黑是双向共用一个 `friendship` 行，资料页用 `blocked_by_me` 决定显示「拉黑」还是「解除拉黑」。`target` 为另一名用户的整数 UID；自己、无法转换的 UID 或不存在的目标在详细模式下返回 HTTP 400 `VALIDATION_INVALID_REQUEST`。`block`、`unblock`、`blocked` 需要 `friend.block` 开关；前两者在处理函数内返回时间戳加 `True` 或 `False`。
+
+例如查询 34 号用户：
+
+```json
+{"target":34}
+```
+
+HTTP 200（仅自己拉黑了对方）：
+
+```json
+{"success":true,"relationship":"blocked","is_friend":false,"blocked_by_me":true,"blocked_by_peer":false}
+```
 
 - `^ POST /friend/blocked` 列出自己拉黑的用户（不含拉黑自己的）。
 
@@ -150,7 +168,29 @@ TFV5 的好友系统基于申请-审核机制：一方发起好友申请后，�
 
 只包含 `blocked_by_userX` 指向自己的一方——拉黑自己的人才需要对方来解除，所以不出现在这里。
 
-本端点按 uid 限流（默认每 10 秒 30 次），超出返回 `{"success": false, "error": "rate_limited"}`。
+本端点按 uid 限流（默认每 10 秒 30 次），超出时详细模式返回 HTTP 429 `RATE_LIMITED`，普通模式业务失败返回时间戳加 `False`。
+
+---
+
+- `^ POST /friend/list` 获取当前用户的好友列表。
+
+请求体：
+
+```json
+{}
+```
+
+返回体示例：
+
+```json
+[12, 34]
+```
+
+数组中只有好友的 uid，不包括未处理的好友申请，也不包含在线状态。没有好友时返回 `[]`。认证失败时返回的 `False` **不是空列表**。
+
+例如要显示上面两名好友的用户名，可继续请求 `GET /auth/uids?uids=12,34`，详见[账号文档](auth.md)。在线状态见下方 `/friend/presence`。
+
+---
 
 - `^ POST /friend/presence` 批量查询好友在线状态（不推送、不持久化）。需全服 `presence` 开关开启。
 
@@ -164,7 +204,7 @@ TFV5 的好友系统基于申请-审核机制：一方发起好友申请后，�
 
 - `<uids>`（可选）要查询的 uid 列表；缺省表示全部好友。服务端取「请求集合 ∩ 好友」，**非好友的 uid 不会返回任何状态**（天然防止任意探测）。
 
-本端点按 uid 限流（默认每 10 秒 30 次），超出返回 `{"success": false, "error": "rate_limited"}`（`detail_error` 模式下为 `RATE_LIMITED`）。
+本端点按 uid 单独限流（默认每 10 秒 30 次），详细模式超限返回 HTTP 429 `RATE_LIMITED`。`uids` 传空数组表示查零人，并不等于省略；非列表或元素无法转为整数时，详细模式返回 HTTP 400 `VALIDATION_INVALID_REQUEST`。
 
 响应：
 
@@ -180,7 +220,7 @@ TFV5 的好友系统基于申请-审核机制：一方发起好友申请后，�
 
 已关闭「展示在线状态」的好友不会出现在 `presence` 中（调用方按未知处理即可）。
 
-`ts` 是服务端计算本次快照的时刻。
+`presence` 对象用字符串作为键，`ts` 是服务端计算本次快照时的 Unix 毫秒时间戳。
 
 客户端应把它和 `presence.update` 的 `ts` 一起排序：
 快照是异步返回的，可能在一条更新的上下线推送之后才到达。

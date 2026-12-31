@@ -116,6 +116,23 @@ TFV5 的通知系统由两部分组成：
 ]
 ```
 
+- `^ POST /notification/query_before` 查询指定时间戳之前的通知。
+
+请求体示例：
+
+```json
+{
+    "time_stamp" : 1700000000.25,
+    "limit" : 50
+}
+```
+
+`time_stamp`（必填）取自当前页**最早**的一条通知。`limit`（可选）是要再往前取的条数，默认为 50，小于 1 按 1 处理，大于 200 按 200 处理。
+
+返回体同 `/notification/query_all`，没有更早的通知时返回 `[]`。要查询断线期间收到的新通知，用下方的 `/notification/query_after`，不要把两个方向弄反了。
+
+---
+
 - `^ POST /notification/query_after` 查询指定时间戳之后的通知。
 
 *注意：不应频繁调用通知接口实现通知收取，在有 WebSocket 连接时，推荐优先使用实时推送。*
@@ -141,6 +158,24 @@ TFV5 的通知系统由两部分组成：
 ```
 
 返回体：删除成功返回时间戳加 `True`，否则返回时间戳加 `False`。
+
+- `^ POST /notification/delete_ids` 删除指定的通知。
+
+请求体示例：
+
+```json
+{
+    "ids" : [12, 34]
+}
+```
+
+`ids` 为通知编号数组，也接受逗号分隔的字符串（如 `"12,34"`）。只能删除自己的通知。
+
+返回：删除是否成功（bool）。
+
+> **这个接口可能只删掉一部分。** 假设 12 是可以删除的通知，34 是还在生效的处罚通知，服务器会删掉 12，保留 34，同时返回 `punishment_locked` 业务错误。此时请刷新列表，不要把 12 和 34 一起重发。失败体的格式见[错误文档](errors.md)。
+
+---
 
 - `^ POST /notification/delete_all` 删除当前用户的全部通知。
 
@@ -299,15 +334,15 @@ WebSocket 信封版本与通知数据版本相互独立。新版客户端在握�
 ```json
 {
     "type" : "AUTH.LOGIN",
-    "token" : <access_jwt>
+    "token" : <access_token>
 }
 ```
 
 > 旧的 `uid` + `password` 握手已移除，WebSocket 仅接受 `token`。
 
-token 无效/过期/吊销（改密、封禁）时登录失败，连接会被关闭；客户端应重新通过 HTTP 登录获取新 token 后重连。WebSocket 仅接受 `AUTH.LOGIN.token` 握手，旧的 `uid` + `password` 握手已移除。
+access token 过期时，先按[登录和刷新](auth.md#登录和刷新)通过 HTTP 续期，成功后用新 token 建立新连接。明确撤销或账号受限时按对应原因处理，不要无限重连。每次重连都要重新握手，接着分别补查消息和持久通知。可参考[重连说明](compatibility.md#手动复核)。
 
-如果登录成功，服务器会返回一个 secret 类型的加密响应，解密后内容如下：
+登录成功后，服务器按当前 WS 帧格式返回：
 
 ```json
 {
@@ -315,9 +350,11 @@ token 无效/过期/吊销（改密、封禁）时登录失败，连接会被关
 }
 ```
 
+若收到 `AUTH.FAILED`，说明本次连接登录失败；若只是网络连接中断，不能据此判断 token 已失效。`REQ.PLAIN_TRANSPORT` 只在部署明确允许时使用，不能把它当作握手失败后的备用请求。
+
 ### 接收实时通知
 
-登录成功后，服务器会主动推送新的通知。推送包也是 secret 类型的加密响应，解密后格式如下：
+登录成功后，服务器会主动推送新的通知。以下为 WS 帧解封后的业务对象：
 
 ```json
 {
@@ -432,7 +469,7 @@ TFV5 在 WebSocket 中支持发送文本和文件消息，可带引用。
 
 服务端对每个用户实施每秒 10 条消息的限流。详情参见[消息文档](message.md)。
 
-**文本消息**格式如下（封装格式参考 secret 类型）：
+**文本消息**格式如下（按[建立连接](#建立连接)中选定的 WS 版本封装，不能直接复用 HTTP 请求体）：
 
 ```json
 {
@@ -545,6 +582,25 @@ TFV5 在 WebSocket 中支持发送文本和文件消息，可带引用。
 ```
 
 `progress` 仅当请求携带且合法时才会出现在广播负载中（`uploading` 时为 `0 ~ 1` 浮点数，否则为 `null`）。
+
+### 哪些推送可以补回来？
+
+- `NOTIFICATION.NEW`：通知已入库。重连后按最后保存的时间戳调用 `/notification/query_after`，按通知 id 去重，再查一次未读数。
+- `MESSAGE.NEW`、`MESSAGE.EDITED`、`MESSAGE.RECALLED`：消息变更见[消息同步](message.md#断线恢复示例)。不要去通知列表找漏掉的聊天记录。
+- `NOTIFICATION.EPHEMERAL`、`presence.update`、`typing.start`、`typing.stop`：只推送当时的状态，不会逐条补发。在线状态可按[好友文档](friend.md)重新查询。
+- `PRIVACY.UPDATED`、`PREFERENCES.UPDATED`：提示设置发生了变化。客户端重连后需要重新读取相应设置。
+- `FILE.MEDIA_READY`：后台生成缩略图等元数据后，在线接收方按 `items` 更新文件展示，见[媒体字段与样例](file.md#媒体元数据与缩略图)。断线时不保证重推，重新查询相关消息中的文件信息。不要把它当成头像变更事件。
+- `badges_changed`（开发版）：服务端向已登录的在线连接广播下列帧。没有用户 ID、增量数据或通知序号；合并短时间内的多次提示，按需重新请求 [POST /auth/badges/list](auth.md#徽章)。不要增加未读数，也不要在旧服上依赖此推送。新客户端应忽略未识别的业务帧。
+
+```json
+{"type":"badges_changed"}
+```
+
+通知数据的 v2 迁移和 WebSocket 的 V2 握手是两回事。`AUTH.LOGIN` 传登录令牌，不需要为通知另发订阅请求。
+
+### 通话信令
+
+呼叫方发 `call.invite`，接听方用 `call.answer` 应答。双方可交换 `call.ice`，结束时发送 `call.hangup`。`call.ack` 是服务器对信令的确认，**不是对方已接听**。掉线期间的通话信令不会存到消息历史。
 
 ### 心跳（PING / PONG）
 
