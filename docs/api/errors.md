@@ -37,7 +37,9 @@
 
 账号尚未激活时，同样返回 HTTP 403，`error` 为 `pending_activation`。`account_banned`、`pending_activation`、`account_readonly` 与 `account_muted` 均保持小写。外部登录未协商时，`user_banned` 转换为 `RESOURCE_USER_BANNED`（403）；协商后使用 `account_banned` 或 `pending_activation`。
 
-[认证扩展](auth.md#登录和刷新)只用于密码登录、外部登录及刷新。请求的 `capabilities` 含 `auth_errors_v2` 时：
+[用户名登录](auth.md#登录和刷新)须显式声明 `login_username_v1`。详细模式下，用户不存在为 HTTP 404 `RESOURCE_USER_NOT_FOUND`（不是任意 HTTP 404）；密码验证通过但账号待激活时，HTTP 403 `pending_activation` 还附带 `"uid" : <uid>`，无需重新查询。UID 方式不增加此字段。普通模式不能依赖错误响应带 UID；两种方式都不应因失败改用另一条路径重试。
+
+[认证错误扩展](auth.md#登录和刷新)只用于密码登录、外部登录及刷新。请求的 `capabilities` 含 `auth_errors_v2` 时：
 
 内部故障使用 `auth_service_unavailable`，刷新过期、无效分别使用 `auth_refresh_expired`、`auth_refresh_invalid`。
 

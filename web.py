@@ -1684,6 +1684,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         return _wellknown_response(document)
 
     AUTH_ERRORS_V2 = "auth_errors_v2"
+    LOGIN_USERNAME_V1 = "login_username_v1"
 
     def wants_auth_errors_v2(req):
         capabilities = req.get("capabilities")
@@ -1692,18 +1693,41 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     @api("/auth/login", methods=["POST"], resolve_identity=False)
     def login(req):
         auth_v2 = wants_auth_errors_v2(req)
-        if auth_v2 and (type(req.get("uid")) is not int or not isinstance(req.get("password"), str)):
-            return {"error": "invalid_request"}
+        caps = req.get('capabilities')
+        by_name = isinstance(caps, list) and LOGIN_USERNAME_V1 in caps and 'username' in req
+        if by_name:
+            username = req['username']
+            if ('uid' in req or not isinstance(username, str) or not username.strip()
+                    or not isinstance(req.get('password'), str)):
+                return {'error': 'invalid_request'}
+        elif auth_v2 and (type(req.get('uid')) is not int or not isinstance(req.get('password'), str)):
+            return {'error': 'invalid_request'}
         try:
-            uid = req["uid"]
-            pwd = req["password"]
-            account_error = password_login_error(uid, pwd)
+            if by_name:
+                rows = user_cursor.username_query(username)
+                if not rows:
+                    return {'error': 'user_not_found'}
+                # 按与公开查询相同的数据库规则匹配
+                uid, canonical_name = rows[0][:2]
+            else:
+                uid = req['uid']
+            account_error, row = password_login_account(uid, req['password'])
+            if by_name and row is not None and (row[0] != uid or row[1] != canonical_name):
+                return {'error': 'auth_failed'}
             if account_error is not None:
-                return {"error": account_error}
-            device_id = req.get("device_id")
-            device_name = req.get("device_name")
-            platform = req.get("platform", 0)
-            return create_session_for_user(uid, device_id, device_name, platform, auth_v2=auth_v2)
+                if by_name and account_error == 'pending_activation':
+                    return {'error': account_error, 'uid': uid}
+                return {'error': account_error}
+            # 使用验证后的同一行
+            if by_name:
+                profile = self_profile(row)
+            result = create_session_for_user(
+                uid, req.get('device_id'), req.get('device_name'), req.get('platform', 0),
+                auth_v2=auth_v2,
+            )
+            if by_name and 'token' in result:
+                result['user'] = profile
+            return result
         except Exception:
             if auth_v2:
                 return {"error": "auth_service_unavailable"}
@@ -1723,22 +1747,20 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         except Exception:
             return {"error": "auth_service_unavailable" if auth_v2 else "auth_failed"}
 
-    def password_login_error(uid, pwd):
+    def password_login_account(uid, pwd):
         if not user_cursor.verify_user(uid, pwd):
-            return "auth_failed"
+            return 'auth_failed', None
         row = get_user_row(uid)
-        if row is None:
-            return "auth_failed"
-        if row[4] == "banned":
+        if row is not None and row[4] == 'banned':
             _sweep_legacy_ban(uid)
             row = get_user_row(uid)
-            if row is None:
-                return "auth_failed"
-        if _active_ban(uid) is not None or row[4] == "banned":
-            return "account_banned"
-        if row[4] == "pending":
-            return "pending_activation"
-        return None
+        if row is None:
+            return 'auth_failed', None
+        if _active_ban(uid) is not None or row[4] == 'banned':
+            return 'account_banned', None
+        if row[4] == 'pending':
+            return 'pending_activation', row
+        return None, row
 
     def create_session_for_user(uid, device_id=None, device_name=None, platform=0, *, auth_v2):
         """
@@ -2392,17 +2414,20 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
         info = user_cursor.uid_query(uid)
         if not info:
             return json.dumps({"success": False, "error": "not_found"})
-        row = info[0]
+        return json.dumps(self_profile(info[0]), ensure_ascii=False)
+
+    def self_profile(row):
+        # 仅限本人
         restriction = None
         if punishments_cursor is not None:
-            active = punishments_cursor.active_restriction(uid)
+            active = punishments_cursor.active_restriction(row[0])
             if active is not None and active[2] in ("ban", "mute"):
                 restriction = {
                     "kind": active[2],
                     "reason": active[3],
                     "expires_at": active[6],
                 }
-        return json.dumps({
+        return {
             "uid": row[0],
             "username": row[1],
             "email": row[2],
@@ -2415,7 +2440,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             "show_online_status": show_online_status_visible(row),
             # 当前生效的禁言/封禁
             "restriction": restriction,
-        }, ensure_ascii=False)
+        }
 
     @api("/auth/change_pwd", methods=["POST"])
     def change_pwd(req):
@@ -3631,7 +3656,7 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
     @app.route("/info")
     def info():
         settings = serialize_server_settings(read_config())
-        settings["capabilities"] = [AUTH_ERRORS_V2, profile_sync.VERSIONS, profile_sync.EVENTS]
+        settings["capabilities"] = [AUTH_ERRORS_V2, profile_sync.VERSIONS, profile_sync.EVENTS, LOGIN_USERNAME_V1]
         return settings
 
     @api('/profile/snapshot', methods=['POST'])
@@ -8112,6 +8137,9 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
             after_mid=after_mid, around_mid=around_mid,
             include_events=include_events)
         records = messages_cursor.serialize_rows(rows)
+        if include_events and 'edit_snapshot_v1' in capabilities:
+            messages_cursor.attach_edit_snapshots(
+                messages_cursor.room_key_of(uid, target_uid, group_id), records)
         if group_id is not None:
             apply_group_sender_names(records, group_id)
         return enrich_message_files(records)
@@ -8263,6 +8291,8 @@ def main(port_api : int, port_tcp : int, pub_pem, pri, ImgCaptcha, user_cursor, 
                         by_mid[r["mid"]] = r
                 records.sort(key=lambda r: (r.get("room_seq") or 0, r.get("mid") or 0))
 
+            if include_events and 'edit_snapshot_v1' in capabilities:
+                messages_cursor.attach_edit_snapshots(room_key, records)
             if room_id.startswith('G'):
                 apply_group_sender_names(records, int(room_id[1:]))
             current_seq = messages_cursor.current_room_seq(room_key)

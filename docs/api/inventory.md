@@ -46,7 +46,7 @@
 |`POST /auth/external/login`|—|`external_token`, `device_id`, `device_name`, `platform`, `capabilities`|[账号](auth.md#post-authexternallogin-外部登录)|A|
 |`POST /auth/external/unbind`|—|`iss`|[账号](auth.md#post-authexternalunbind-解绑外部身份)|A|
 |`POST /auth/forgot_password`|—|`email`|[账号](auth.md#找回密码)|A|
-|`POST /auth/login`|—|`uid`\*, `password`\*, `device_id`, `device_name`, `platform`, `capabilities`|[账号](auth.md#登录和刷新)|A|
+|`POST /auth/login`|—|`uid` 或 `username`（须声明 `login_username_v1`）, `password`\*, `device_id`, `device_name`, `platform`, `capabilities`|[账号](auth.md#登录和刷新)|A|
 |`POST /auth/logout`|—|—|[账号](auth.md#会话和设备)|A|
 |`POST /auth/manage/ban`|—|`change_uid`\*|[账号](auth.md#管理接口)|A|
 |`POST /auth/manage/create`|—|`username`\*, `target_password`\*, `new_auth`, `email`\*, `sign`\*, `introduction`\*|[账号](auth.md#管理接口)|A|

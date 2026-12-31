@@ -10,7 +10,7 @@
 
 ```json
 {
-    "capabilities" : ["auth_errors_v2", "profile_versions_v1", "profile_events_v1"],
+    "capabilities" : ["auth_errors_v2", "profile_versions_v1", "profile_events_v1", "login_username_v1"],
     "captcha" : <is_captcha>,
     "captcha_provider" : <captcha_provider>,
     "captcha_site_key" : <captcha_site_key>,
@@ -180,6 +180,8 @@ HS256 模式下 JWKS 为空数组，属正常现象。
 `GET /info` 的 `capabilities` 是服务端支持的可选协议列表，与 `features` 的功能开关分开。含 `auth_errors_v2` 时，客户端可在密码登录、外部登录和刷新请求的 `capabilities` 数组中逐次声明同名能力，以获取 `refresh_expires_at` 和细分错误。
 
 仅发现能力不会改变响应，读取错误还须传 `detail_error: true`。详见[登录和刷新](auth.md#登录和刷新)。
+
+- `login_username_v1`：在 `/auth/login` 中显式声明后，用 `username` 代替 `uid`，成功时附带本人 `user` 快照。
 
 - `profile_versions_v1`：在 [POST /profile/snapshot](avatar.md#资料快照) 的请求体中声明，批量读取公开资料和实际使用的头像版本。
 - `profile_events_v1`：在每条 WS 连接的 [AUTH.LOGIN](notification.md#登录) 中声明，接收有关联的资料变化提示，不需要另发订阅帧。

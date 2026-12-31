@@ -9,7 +9,7 @@
 
 ## 登录和刷新
 
-**`auth_errors_v2`**：请见查看 [GET /info](info.md#功能开关和客户端能力) 的 `capabilities`。
+**`auth_errors_v2`**：查看 [GET /info](info.md#功能开关和客户端能力) 的 `capabilities`。
 
 支持时，在 `/auth/login`、`/auth/external/login` 和 `/auth/refresh` 的每次请求中分别传 `"capabilities": ["auth_errors_v2"]`。不存在或非数组或不含该字符串均沿用原协议。
 
@@ -19,7 +19,36 @@
 
 查询失败，不要据此退出登录或重放请求。
 
-- `^ POST /auth/login` 使用 UID 与密码换取会话令牌（access token + refresh token）
+- `^ POST /auth/login` 使用 UID 或已协商的用户名与密码换取会话令牌（access token + refresh token）。
+
+**路径选择**：只在当前服务器的 `capabilities` 字符串数组明确包含 `login_username_v1` 时，才能直接提交用户名。
+
+否则需要先[按用户名查询](#查询用户)取得 UID，按原流程登录。只
+
+在提交密码前选择一次。
+
+**用户名方式**（当服务器同时声明 `auth_errors_v2` 时）：
+
+```
+{
+    "username" : <username>,
+    "password" : <password>,
+    "capabilities" : ["login_username_v1", "auth_errors_v2"],
+    "detail_error" : true
+}
+```
+
+`username` 为非空字符串，匹配规则与按用户名查询一致。
+
+不能同时传 `uid`。
+
+可选设备字段同 UID 方式。两个能力各自独立。
+
+若只支持 `login_username_v1`，只传该项。
+
+成功时在下方会话返回体中额外提供 `"user" : <self_profile>`，结构和字段权限与 [POST /auth/query_self](#查询用户) 一致，包含整数 `uid`、账号原始大小写、本人邮箱和隐私选项。
+
+该快照用于初始化本人资料，公开资料后续仍按[资料快照](avatar.md#资料快照)更新。
 
 > **注意**：当前不再接受 `UID+PWD` 或旧 JWT，若客户端需连接 v5.5.3，请在登录请求中保留 `"jwt": true`。
 
@@ -62,9 +91,11 @@
 | 凭据错误 | 401 | `AUTH_FAILED` |
 | 达到会话数上限且无法替换旧会话 | 403 | `AUTH_TOKEN_LIMIT_REACHED` |
 | 账号被封禁 | 403 | `account_banned` |
-| 账号未激活 | 403 | `pending_activation` |
-| 已协商：`uid` 非整数或 `password` 非字符串 | 400 | `VALIDATION_INVALID_REQUEST` |
-| 已协商：会话创建、签发、登记等内部故障 | 503 | `AUTH_SERVICE_UNAVAILABLE` |
+| 用户名方式：用户不存在 | 404 | `RESOURCE_USER_NOT_FOUND` |
+| 密码正确但账号未激活 | 403 | `pending_activation`，用户名方式还会返回 `uid`（可为 `0`），用于激活及重发验证码 |
+| 用户名方式：空白用户名、用户名和 UID 同传、密码非字符串 | 400 | `VALIDATION_INVALID_REQUEST` |
+| UID 方式且声明 `auth_errors_v2`：`uid` 非整数或 `password` 非字符串 | 400 | `VALIDATION_INVALID_REQUEST` |
+| 已声明 `auth_errors_v2`：会话创建、签发、登记等内部故障 | 503 | `AUTH_SERVICE_UNAVAILABLE` |
 
 未协商时，创建会话、签发或登记令牌失败也可能返回 `AUTH_FAILED`，处理异常可能直接返回时间戳加 `False`，不一定是密码错误。
 

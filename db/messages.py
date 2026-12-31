@@ -791,7 +791,7 @@ class MessagesDb(Db):
         cursor = self.sync_cursor_for_mid(room_key, mid)
         if cursor is None or cursor[0] is None:
             return None
-        # recall_message moves the old mid to a new sequence; include that tombstone.
+        # Preserve the legacy cursor behavior
         return max(cursor[0] - 1, 0) if cursor[1] else cursor[0]
 
     def query_missing_sequences(self, room_key: str, sequences: list,
@@ -1218,37 +1218,73 @@ class MessagesDb(Db):
 
     def edit_message(self, mid: int, sender_uid: int, content: str,
                      edited_at: float) -> bool:
-        """改自己的消息正文。
-
-        **不动 `room_seq`**：它是排序键，抬一下这条消息就会跑到列表末尾。
-        代价是离线客户端走增量同步时看不到这次编辑（下次拉历史才更新），
-        在线客户端靠 `message.edited` 实时事件拿到新内容。
-        """
+        """保留消息排序，编辑事件正文在同一事务提交"""
         with self.lock:
             def operation():
-                self.cursor.execute(
-                    """UPDATE messages SET content = ?, edited_at = ?
-                       WHERE mid = ? AND sender_uid = ? AND deleted = 0
-                         AND content_type = 'plain'""",
-                    (content, edited_at, mid, sender_uid),
-                )
-                changed = self.cursor.rowcount
-                self.conn.commit()
-                return changed > 0
+                try:
+                    self.cursor.execute(
+                        """UPDATE messages SET content = ?, edited_at = ?
+                           WHERE mid = ? AND sender_uid = ? AND deleted = 0
+                             AND content_type = 'plain'""",
+                        (content, edited_at, mid, sender_uid),
+                    )
+                    if not self.cursor.rowcount:
+                        self.conn.rollback()
+                        return False
+                    self.cursor.execute(
+                        'SELECT room_key, receiver_uid, group_id FROM messages WHERE mid = ?',
+                        (mid,),
+                    )
+                    key, receiver, group = self.cursor.fetchone()
+                    self._append_change_locked(key, sender_uid, receiver, group,
+                                               'message.edited', mid, edited_at)
+                    self.conn.commit()
+                    return True
+                except Exception:
+                    self.conn.rollback()
+                    raise
 
             return self._execute_with_retry(operation)
 
+    def _append_change_locked(self, room_key, actor, receiver, group, kind, target_mid, at):
+        # 只存指针
+        seq = self._allocate_room_sequences_locked(room_key)
+        self._insert_message_locked(
+            '''INSERT INTO messages
+               (client_mid, sender_uid, receiver_uid, group_id, content, content_type,
+                file_hash, send_time, quote, file_name, forwarded, duration, room_key, room_seq)
+               VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, -1, NULL, -1, NULL, ?, ?)''',
+            (actor, receiver, group, self.build_event_content(kind, target_mid=target_mid),
+             self.EVENT_CONTENT_TYPE, at, room_key, seq),
+        )
+        return seq
+
+    def attach_edit_snapshots(self, room_key, records):
+        """为本页每个目标的最后一次编辑附上当前内容"""
+        targets = {}
+        for record in records:
+            if record.get('content_type') != self.EVENT_CONTENT_TYPE:
+                continue
+            event = self.parse_event_content(record.get('content'))
+            if event and event.get('kind') == 'message.edited' and type(event.get('target_mid')) is int:
+                targets[event['target_mid']] = record
+        ids = list(targets)
+        for start in range(0, len(ids), 400):
+            batch = ids[start:start + 400]
+            params = ','.join('?' for _ in batch)
+            rows = self.query(
+                f"SELECT mid, content, edited_at FROM messages WHERE room_key = ? "
+                f"AND deleted = 0 AND content_type = 'plain' AND mid IN ({params})",
+                (room_key, *batch),
+            )
+            for mid, text, at in rows:
+                targets[mid]['edit_snapshot'] = {'content': text, 'edited_at': at}
+
     def recall_message(self, mid: int, deleted_by: int, emit_event: bool = True) -> int:
-        """撤回消息
+        """
+        撤回消息
 
-        **不动 `room_seq`**（与 edit_message 同理由）：
-
-        曾经的实现把被撤回消息的 room_seq 抬到最新，让任何重新拉取该行的
-        客户端（历史分页 / 补洞 / 冷启动全量）都看到它"挪"到列表末尾，
-        原位留下一个永远无法填上的 seq 空洞——客户端表现为原消息位置出现
-        「中间还有 N 条消息」占位，而列表末尾多出一个幽灵"消息已撤回"行。
-        撤回的同步可见性由紧随其后的 event 行（占新 seq）承担，
-        在线客户端另靠 MESSAGE.RECALLED 实时事件，不需要挪行。
+        不再移动 room_seq
         """
         with self.lock:
             def operation():
@@ -1261,27 +1297,26 @@ class MessagesDb(Db):
                     self.conn.commit()
                     return 0
                 room_key, receiver_uid, group_id = row
-                room_seq = self._allocate_room_sequences_locked(room_key, 1 if emit_event else 0)
+                at = time.time()
                 self.cursor.execute(
                     """UPDATE messages SET deleted = 1, deleted_at = ?, deleted_by = ?
                        WHERE mid = ? AND deleted = 0""",
-                    (time.time(), deleted_by, mid),
+                    (at, deleted_by, mid),
                 )
                 if self.cursor.rowcount == 0:
                     self.conn.rollback()
                     return 0
-                if emit_event:
-                    event_mid = self._insert_message_locked(
-                        """INSERT INTO messages
-                           (client_mid, sender_uid, receiver_uid, group_id, content, content_type,
-                             file_hash, send_time, quote, file_name, forwarded, duration, room_key, room_seq)
-                            VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, -1, NULL, -1, NULL, ?, ?)""",
-                        (deleted_by, receiver_uid, group_id,
-                         self.build_event_content("message.recalled", target_mid=mid),
-                         self.EVENT_CONTENT_TYPE, time.time(), room_key, room_seq),
-                    )
-                self.conn.commit()
-                return room_seq
+                try:
+                    if emit_event:
+                        room_seq = self._append_change_locked(
+                            room_key, deleted_by, receiver_uid, group_id, 'message.recalled', mid, at)
+                    else:
+                        room_seq = self._allocate_room_sequences_locked(room_key, 0)
+                    self.conn.commit()
+                    return room_seq
+                except Exception:
+                    self.conn.rollback()
+                    raise
             return self._execute_with_retry(operation)
 
     def delete_message(self, mid: int) -> bool:

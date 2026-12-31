@@ -168,7 +168,9 @@ os.urandom(32)
 
 > **破坏性变更**：不再接受请求体中的 `uid` + `password` 直接认证，也不再支持旧版 JWT（无 `sid` 的旧 token）以及外部 JWT 直接作为 bearer。旧版认证已完全移除，请求体里的 `uid`、`password` 字段（凭据类接口除外）不再参与身份认证。
 
-1. **登录**：调用 `/auth/login`，请求体携带 `uid`、`password`（可选 `device_id`、`device_name`、`platform`）。需要兼容 v5.5.3 时保留 `jwt: true`，否则旧服可能只返回布尔值。`detail_error` 只选择错误格式。
+1. **登录**：在提交密码前选择一次 `/auth/login` 请求格式。当前服务器明确声明 `login_username_v1` 时，可按[用户名方式](auth.md#登录和刷新)直接提交用户名，省去一次串行查询并取得本人资料。能力未知或未支持则先查 UID；旧客户端仍可使用下方 UID 方式。两种方式共用原登录限流，失败或超时不要自动切换或重放。
+
+   UID 请求体携带 `uid`、`password`（可选 `device_id`、`device_name`、`platform`）。需要兼容 v5.5.3 时保留 `jwt: true`，否则旧服可能只返回布尔值。`detail_error` 只选择错误格式。
 
    ```json
    {
